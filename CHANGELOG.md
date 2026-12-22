@@ -7,6 +7,17 @@
 - `Camera.snapshot()` accepts `quality="low"` for the smaller sub-stream picture
   and `channel_id` for another lens, such as the tele lens of a TrackMix LTE. The
   CLI has matching `--quality` and `--channel-id` options. Defaults are unchanged.
+- `PushClient.subscribe()` supports cameras without push v2. When message `522` is
+  answered with `405`, it sends one legacy registration (message `124`) for the
+  same receiver; a later call renews it if it was accepted. The message sequence
+  was observed with a test script on a TrackMix LTE and a Go Ranger PT;
+  `subscribe()` itself has only been tested offline. No query or removal command
+  is known for this registration, so `status()` returns `unknown` and
+  `unsubscribe()` returns `unsupported`, both without a request.
+- Notifications with `pushVersion` `v1.1`, which these cameras send. Their
+  `event_type` stays `ALARM`. `PushEvent.detected_labels` returns the labels
+  named in the alert text. `is_people()` and `is_vehicle()` use the labels
+  `Person` and `Vehicle`, `is_motion()` also `Animal`.
 
 ### Fixed
 

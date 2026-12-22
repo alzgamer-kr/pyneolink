@@ -13,7 +13,12 @@ from pyneolink.config import load_config
 from pyneolink.core.storage import StateDocument, document_identity, read_document
 from pyneolink.internal.push_fcm import PURPOSE, emit, exclusive_run, save_state
 from pyneolink.internal.push_protocol import APPROVED_CAMERA, legacy_payload
-from pyneolink.internal.push_registration import V2_PURPOSE, listener_payload, request_client_state
+from pyneolink.internal.push_registration import (
+    LEGACY_PURPOSE,
+    V2_PURPOSE,
+    listener_payload,
+    request_client_state,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 DELETE_URL = "https://pushx.reolink.com/v2/client/listening-devices/deletion"
@@ -173,6 +178,27 @@ def get_subscription_status(client_id: str, *, diagnostic_path: Path | None = No
     return result
 
 
+def describe_legacy(state: dict) -> dict:
+    """Report a legacy registration from local state, without any request.
+
+    No camera command is known that queries or removes a registration made with
+    message 124. The v2 requests address a client ID that such a camera never
+    issued, so they are not sent.
+    """
+    return {
+        "protocol": "legacy",
+        "registration_status": state.get("registration_status"),
+        "registration_attempted_at": state.get("registration_attempted_at"),
+        "registration_accepted_at": state.get("registration_accepted_at"),
+        "subscription_status": "unknown",
+        "removal_supported": False,
+        "removal_accepted": False,
+        "removal_verified": False,
+        "network": False,
+        "camera_connections": 0,
+    }
+
+
 def unsubscribe(
     config,
     credentials: Path | StateDocument,
@@ -215,7 +241,7 @@ def unsubscribe(
         legacy_payload(token, receiver["client_id"])
         if token != receiver["fcm_credentials"]["fcm"]["registration"]["token"]:
             raise ValueError("FCM token mismatch")
-        if not isinstance(state, dict) or state.get("purpose") != V2_PURPOSE:
+        if not isinstance(state, dict) or state.get("purpose") not in (V2_PURPOSE, LEGACY_PURPOSE):
             raise ValueError("Dedicated Reolink client required")
         if state.get("camera") != config.name or config.channel_id != 0:
             raise ValueError("Push camera identity mismatch or unsupported channel")
@@ -223,6 +249,8 @@ def unsubscribe(
             raise ValueError("Registered camera UID mismatch")
         if state.get("fcm_token_sha256") != hashlib.sha256(token.encode("ascii")).hexdigest():
             raise ValueError("Receiver binding mismatch")
+        if state["purpose"] == LEGACY_PURPOSE:
+            return describe_legacy(state)
         listener_payload(state["client_id"], config.uid)
         if check_subscription:
             if via_camera:
@@ -332,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         if check_subscription:
             emit("push-status" if args.command else "subscription-check-result", **result)
-            if args.via_camera:
+            if args.via_camera or result.get("protocol") == "legacy":
                 return 0 if result["subscription_status"] != "unknown" else 1
             return 0 if 200 <= result["http_status"] < 300 else 1
         event = "unsubscribe-result" if allow_unsubscribe else "offline-unsubscribe-ok"

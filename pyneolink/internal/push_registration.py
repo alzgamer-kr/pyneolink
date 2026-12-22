@@ -1,4 +1,4 @@
-"""Separate opt-in v2 push registration steps; no public SDK changes."""
+"""Separate opt-in push registration steps: v2, and legacy for cameras without it."""
 
 from __future__ import annotations
 
@@ -13,15 +13,18 @@ from xml.etree import ElementTree as ET
 
 from pyneolink.camera import Camera
 from pyneolink.config import CameraConfig, load_config
+from pyneolink.core.bc import ProtocolError
 from pyneolink.core.storage import StateDocument, document_exists, read_document
 from pyneolink.internal.push_fcm import PURPOSE, SafeDependencyLog, emit, exclusive_run, save_state
-from pyneolink.internal.push_protocol import APPROVED_CAMERA, legacy_payload
+from pyneolink.internal.push_protocol import APPROVED_CAMERA, PUSH_INFO_ID, legacy_payload, parse_register_handle
 
 ROOT = Path(__file__).resolve().parents[2]
 PUSH_CLIENT_ID = 522
 PUSH_CREATE_LISTENER = 524
 PUSH_CLIENT_STATE = 526
 V2_PURPOSE = "dedicated-test-reolink-v2-client"
+LEGACY_PURPOSE = "dedicated-reolink-legacy-registration"
+UNSUPPORTED_COMMAND = 405
 OUTPUT = ROOT / ".tmp/push/reolink-v2.json"
 
 
@@ -146,12 +149,13 @@ def request_client_id(
 
     Despite the Get name, this may create a server-side client identity.
     It never sends CreatePushListener (524), enables push, or deletes listeners.
+    A saved legacy registration is no v2 identity; a new identity replaces it.
     """
     if not allow_registration or config.channel_id != 0:
         raise ValueError("Explicit registration approval and standalone camera required")
     payload = client_id_payload(token)
     with exclusive_run(output):
-        if document_exists(output):
+        if document_exists(output) and load_legacy_state(config, output) is None:
             raise FileExistsError("Existing v2 identity will not be replaced")
         camera = camera_factory(config, debug=False, state_path=None)
         try:
@@ -250,6 +254,103 @@ def create_listener(
         finally:
             camera.close()
         return {**state["listener_response"], "listener_created": accepted, "delivery_proven": False}
+
+
+def push_v2_unsupported(result: dict) -> bool:
+    """Accept only a 405 reply to 522 as proof that the camera has no push v2."""
+    return result.get("msg_id") == PUSH_CLIENT_ID and result.get("response_code") == UNSUPPORTED_COMMAND
+
+
+def load_legacy_state(config: CameraConfig, output: Path | StateDocument) -> dict | None:
+    """Return this camera's saved legacy registration, or None if there is none.
+
+    The token digest is not compared: message 124 carries the token itself, so
+    a renewal also replaces the token of a receiver that was initialized again.
+    """
+    state = read_document(output) if document_exists(output) else None
+    if not isinstance(state, dict) or state.get("purpose") != LEGACY_PURPOSE:
+        return None
+    if state.get("camera") != config.name or state.get("camera_uid") != config.uid:
+        raise ValueError("Legacy registration belongs to a different camera")
+    return state
+
+
+def send_legacy_registration(camera: Camera, payload: bytes) -> dict[str, object]:
+    """Send 124 once and classify the reply without returning its private fields.
+
+    Status 200 with a registerHandle that is not negative is accepted; another
+    status or a negative handle is rejected. Without a complete reply the
+    outcome stays pending-or-unknown.
+    """
+    result: dict[str, object] = {"registration_status": "pending-or-unknown", "registration_accepted": False}
+    try:
+        reply = camera.command(PUSH_INFO_ID, payload, retry_on_timeout=False, reconnect_retries=0)
+    except (OSError, EOFError, ProtocolError) as exc:
+        return {**result, "creation_error_type": type(exc).__name__}
+    result.update(
+        msg_id=reply.header.msg_id,
+        response_code=reply.header.response_code,
+        response_status=reply.header.status,
+    )
+    if reply.header.msg_id != PUSH_INFO_ID:
+        return result
+    accepted = False
+    if reply.header.status == 200:
+        try:
+            accepted = parse_register_handle(reply.payload) >= 0
+        except (ValueError, ET.ParseError):
+            return {**result, "parse_error": "unexpected-push-registration-payload"}
+    result.update(registration_status="accepted" if accepted else "rejected", registration_accepted=accepted)
+    return result
+
+
+def create_legacy_registration(
+    config: CameraConfig,
+    token: str,
+    client_id: str,
+    output: Path | StateDocument,
+    *,
+    allow_registration: bool = False,
+    camera_factory=Camera,
+) -> dict[str, object]:
+    """Register the receiver's own identity with 124, or renew that registration.
+
+    For cameras that answer 522 with 405. Persist uncertainty before sending;
+    never retry implicitly. A saved v2 identity is not replaced.
+    """
+    if not allow_registration or config.channel_id != 0:
+        raise ValueError("Explicit registration approval and standalone camera required")
+    payload = legacy_payload(token, client_id)
+    with exclusive_run(output):
+        previous = load_legacy_state(config, output)
+        if previous is None and document_exists(output):
+            raise FileExistsError("Existing v2 identity will not be replaced")
+        camera = camera_factory(config, debug=False, state_path=None)
+        try:
+            with camera:
+                now = time.time()
+                state = {
+                    # Kept on renewal: unread events from before it stay readable.
+                    "subscription_started_at": now,
+                    **(previous or {}),
+                    "purpose": LEGACY_PURPOSE,
+                    "protocol": "legacy",
+                    "camera": config.name,
+                    "camera_uid": config.uid,
+                    "fcm_token_sha256": hashlib.sha256(token.encode("ascii")).hexdigest(),
+                    "registration_status": "pending-or-unknown",
+                    "registration_attempted_at": now,
+                }
+                save_state(output, state)
+                result = send_legacy_registration(camera, payload)
+                state["registration_status"] = result["registration_status"]
+                if result["registration_accepted"]:
+                    state["registration_accepted_at"] = time.time()
+                save_state(output, state)
+        finally:
+            camera.close()
+        renewal = previous is not None and "registration_accepted_at" in previous
+        return {"protocol": "legacy", "renewal": renewal, **result, "delivery_proven": False}
 
 
 def main(argv: list[str] | None = None) -> int:

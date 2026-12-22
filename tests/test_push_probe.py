@@ -53,6 +53,7 @@ def test_subscribe_preflight_is_offline(identity, exists):
     before = credentials.read_bytes()
     result = probe.subscribe(config, credentials, state)
     assert result["planned_msg_ids"] == ([526, 524] if exists else [522, 524])
+    assert result.get("fallback_msg_ids") == (None if exists else [124])
     assert result["network"] is False
     assert state.exists() is exists
     assert credentials.read_bytes() == before

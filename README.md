@@ -166,7 +166,8 @@ the cloud and, by default, a brief verification session. Watch/read never opens
 a camera connection and does not enable or disable subscriptions implicitly.
 This is reverse-engineered support, physically tested on several standalone cameras.
 Other firmware, NVR channels and multi-lens devices are not yet validated;
-nonzero channels are currently rejected.
+nonzero channels are currently rejected. Some cameras need the older registration
+described in [Cameras Without Push V2](#cameras-without-push-v2).
 
 Install optional receiver dependencies:
 
@@ -259,6 +260,27 @@ rejected HTTP request. Unknown outcomes are not automatically repeated.
 Normal output is compact. Add `--json` for structured results/events or `--debug`
 for sanitized diagnostics on stderr. Debug does not print tokens or raw bodies.
 
+#### Cameras Without Push V2
+
+Some cameras answer the v2 request (message `522`) with `405`. `subscribe` then
+sends one legacy registration (message `124`) with the same receiver identity. In
+a test script, a TrackMix LTE (firmware v3.0.0.4346_24121800) and a Go Ranger PT
+(firmware build 24120500) accepted it, and person and vehicle notifications
+arrived a few seconds after the event. The phone app kept receiving its own
+notifications. `subscribe` itself has only been tested offline; see the
+[test notes](docs/push-testing.md#legacy-registration-without-push-v2-after-061).
+
+- `result.info()["protocol"]` is `"legacy"`. As with v2, an accepted request does
+  not prove delivery.
+- No camera command is known that queries or removes this registration. `status`
+  reports `unknown` and `unsubscribe` reports `unsupported`, both with `ok=False`
+  and without a connection. Stopping watch only ends the reception on this PC;
+  the camera stays registered.
+- A further `subscribe` renews an accepted registration by sending message `124`
+  once more. After a rejected or unanswered one it starts with `522` again.
+  Nothing is repeated automatically, and it is unknown whether such a
+  registration expires.
+
 #### Observed Push Event Types
 
 The following `event_type` values have been observed in physical tests:
@@ -270,6 +292,7 @@ The following `event_type` values have been observed in physical tests:
 | `VEHICLE` | Vehicle detection. |
 | `TEST` | Test notification requested from the official application. |
 | `LPC` | Low-battery warning, confirmed from the full push payload on Reolink Argus Eco. The exact battery threshold and availability on other models remain unverified. |
+| `ALARM` | Person, vehicle, or animal detection on cameras [without push v2](#cameras-without-push-v2), whose messages have `pushVersion` `v1.1`. Only the text tells them apart; see `detected_labels` in the [Python API](#python-api). |
 
 These are observed values, not an exhaustive enum. For supported push envelope
 versions, the SDK preserves other `event_type` strings rather than filtering them
@@ -330,8 +353,8 @@ python -m pyneolink.cli --camera "Home-Front" push watch --raw-output .tmp/logs/
 
 The SDK equivalent is `push.watch(raw_output=".tmp/logs/push/front-raw.jsonl")`.
 Each JSONL record contains `received_at` (UTC), `persistent_id`, and `notification`.
-For v2 events, inspect `notification.data.ALMTYPE`, `alert`, `title`, and `ALMNAME`
-when present. Unknown fields and duplicate deliveries are preserved. This is
+For v1.1 and v2 events, inspect `notification.data.ALMTYPE`, `alert`, `title`, and
+`ALMNAME` when present. Unknown fields and duplicate deliveries are preserved. This is
 the decrypted application message, not a packet capture of FCM transport frames.
 
 **Sensitive diagnostic output:** full messages may contain device identifiers,
@@ -486,6 +509,14 @@ programs. `PushEvent.info()` includes summary fields and the notification title;
 - `is_people()`, `is_vehicle()`, and `is_test()` for their exact event codes.
 - `is_motion()` for `MD`, `PEOPLE`, or `VEHICLE`; `is_general_motion()` for `MD`
   alone. Unrecognized codes are preserved, not guessed to be motion.
+- `detected_labels` for `v1.1` events with the code `ALARM`: the words in front of
+  "is detected from" in the alert text, such as `("Person", "Vehicle")` for
+  "Person, Vehicle is detected from Yard.". `is_people()` and `is_vehicle()` also
+  use the labels `Person` and `Vehicle`, so an event can be both; `is_motion()`
+  uses these and `Animal`. The camera name is never evaluated. Only these labels
+  and this English wording were observed; any other text yields no labels, and
+  `event_type` stays `ALARM`.
+  The CLI shows the text with `--full-response`.
 - `low_battery()` for `LPC` (confirmed on Argus Eco) and `LP` (mapped to
   `LowBatteryTip` in the official Android app, not physically verified here).
   Neither supplies a battery percentage or promises a universal threshold.

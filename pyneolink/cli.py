@@ -456,7 +456,16 @@ class CLI:
                 "removal-accepted": "Removal accepted; not yet verified.",
                 "verification-unavailable": "Could not verify subscription; no create request sent.",
                 "creation-unconfirmed": "Creation result is unknown; no automatic retry.",
+                "subscription-rejected": "Subscription rejected by the camera.",
             }
+            if result.details.get("protocol") == "legacy":
+                messages.update(
+                    {
+                        "subscription-accepted": "Subscription accepted (legacy registration; no status or removal).",
+                        "unknown": "Legacy registration: its current state cannot be queried.",
+                        "unsupported": "Legacy registration: no removal command is known; nothing was sent.",
+                    }
+                )
             print(messages.get(result.status, f"Push: {result.status}."))
         if args.debug:
             diagnostic(result.info())
