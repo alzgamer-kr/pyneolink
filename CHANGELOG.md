@@ -18,6 +18,8 @@
   accepts a confirmation for every announced session. The new `wake_timeout`
   keyword (45 seconds) limits registration and channel setup together; `timeout`
   still limits the lookup and the reads of the resulting connection.
+- Repeat the lookup every 8 seconds while waiting for a sleeping camera, and
+  follow the camera to another register server.
 - One unreachable candidate address no longer stops the other candidates, and a
   channel opened by the camera (`D2C_T`) is answered.
 - Close the UDP socket on every failed relay attempt. Candidates that never

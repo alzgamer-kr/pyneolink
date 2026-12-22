@@ -253,6 +253,7 @@ def test_register_failure_is_typed_timeout_and_closes_socket(monkeypatch, timeou
     sock = Mock()
     sock.getsockname.return_value = ("", 12345)
     monkeypatch.setattr("pyneolink.core.udp_transport.socket.socket", lambda *args: sock)
+    monkeypatch.setattr("pyneolink.core.udp_transport._lookup_destinations", lambda *args: [])
     monkeypatch.setattr("pyneolink.core.udp_transport._lookup_with_socket", lambda *args, **kw: SimpleNamespace(xml=""))
     monkeypatch.setattr("pyneolink.core.udp_transport._find_in_xml", lambda *args: ("127.0.0.1", 9999))
     monkeypatch.setattr("pyneolink.core.udp_transport._local_ip_for", lambda *args: "127.0.0.1")

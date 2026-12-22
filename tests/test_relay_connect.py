@@ -211,6 +211,70 @@ def test_late_unsolicited_address_is_used_without_another_registration(network, 
     assert len(network.tagged("C2R_C")) == 1
 
 
+@pytest.fixture
+def moving(network, monkeypatch):
+    """A lookup that names another register server from the second time on, then the first one again."""
+    monkeypatch.setattr(udp_transport, "LOOKUP_REPEAT_INTERVAL_SECONDS", 0.3)
+    answers = iter([REGISTER, REGISTER, CAMERA, CAMERA])  # One lookup consists of two queries.
+
+    def lookup(request):
+        if request.tag == "C2M_Q":
+            return [located(next(answers, REGISTER), RELAY)]
+
+    monkeypatch.setattr(network, "lookup", lookup)
+    return CAMERA
+
+
+def test_camera_is_followed_to_another_register_server_and_back(network, moving):
+    def script(request):
+        asked = [item.to for item in network.tagged("C2R_C")]
+        if request.tag == "C2R_C" and request.to == REGISTER:
+            returned = moving in asked and REGISTER in asked[asked.index(moving) :]
+            return [announce(1, relay=RELAY if returned else ASLEEP)]
+        if request.tag == "C2D_T":
+            return [confirm(request, did=7)]
+
+    network.script = script
+    connection = connect()
+    connection.close()
+    assert connection.addr == RELAY
+    assert len({(item.value("cid"), item.port) for item in network.tagged("C2R_C")}) == 1
+    assert {item.to for item in network.tagged("C2R_CFM")} == {REGISTER}
+
+
+def test_channel_is_confirmed_to_the_server_that_announced_it(network, moving):
+    def script(request):
+        if request.tag == "C2R_C" and request.to == moving:
+            return [announce(1, relay=RELAY)]  # a late reply of the first server
+        if request.tag == "C2D_T":
+            return [confirm(request, did=7)]
+
+    network.script = script
+    connect().close()
+    assert network.tagged("C2R_C")[-1].to == moving
+    assert {(item.to, item.value("sid")) for item in network.tagged("C2R_CFM")} == {(REGISTER, "1")}
+
+
+def test_contradicting_lookup_replies_do_not_add_up(network, monkeypatch):
+    monkeypatch.setattr(udp_transport, "REGISTER_RESEND_DELAYS_SECONDS", (30,))
+    monkeypatch.setattr(udp_transport, "LOOKUP_REPEAT_INTERVAL_SECONDS", 0.05)
+    replies = [located(REGISTER, RELAY), located(CAMERA, RELAY), located(REGISTER, ASLEEP)]
+    monkeypatch.setattr(network, "lookup", lambda request: replies if request.tag == "C2M_Q" else [])
+    with pytest.raises(RegistrationUnavailableError):
+        connect(wake_timeout=1.5)
+    assert len(network.tagged("C2M_Q")) > 6
+    assert [item.to for item in network.tagged("C2R_C")] == [REGISTER, CAMERA]
+
+
+def test_lookup_is_not_repeated_while_an_address_is_probed(network, monkeypatch):
+    monkeypatch.setattr(udp_transport, "LOOKUP_REPEAT_INTERVAL_SECONDS", 0.1)
+    network.script = lambda request: [announce(1, relay=RELAY)] if request.tag == "C2R_C" else []
+    with pytest.raises(RegistrationUnavailableError):
+        connect(wake_timeout=1.5)
+    probed_at = network.tagged("C2D_T")[0].at
+    assert all(item.at <= probed_at for item in network.tagged("C2M_Q"))
+
+
 def test_registration_is_repeated_with_a_growing_delay(network, monkeypatch):
     monkeypatch.setattr(udp_transport, "REGISTER_RESEND_DELAYS_SECONDS", (0.1, 0.5))
     with pytest.raises(RegistrationUnavailableError):
