@@ -1,5 +1,56 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `Camera.snapshot()` accepts `quality="low"` for the smaller sub-stream picture
+  and `channel_id` for another lens, such as the tele lens of a TrackMix LTE. The
+  CLI has matching `--quality` and `--channel-id` options. Defaults are unchanged.
+- `PushClient.subscribe()` supports cameras without push v2. When message `522` is
+  answered with `405`, it sends one legacy registration (message `124`) for the
+  same receiver; a later call renews it if it was accepted. The message sequence
+  was observed with a test script on a TrackMix LTE and a Go Ranger PT;
+  `subscribe()` itself has only been tested offline. No query or removal command
+  is known for this registration, so `status()` returns `unknown` and
+  `unsubscribe()` returns `unsupported`, both without a request.
+- Notifications with `pushVersion` `v1.1`, which these cameras send. Their
+  `event_type` stays `ALARM`. `PushEvent.detected_labels` returns the labels
+  named in the alert text. `is_people()` and `is_vehicle()` use the labels
+  `Person` and `Vehicle`, `is_motion()` also `Animal`.
+
+### Fixed
+
+- Read replies with a negative 32-bit status, such as `-10002` in reply to
+  message `124`, completely. The status fills the response-code and class
+  fields; the payload offset behind it was not consumed, which garbled the
+  reply and desynchronized the following frame. `Header.status` and the error
+  messages show the signed value, `response_code` and `msg_class` are unchanged.
+  The body layout is inferred from its length because the reply did not occur
+  again.
+- Wait for battery cameras that are still asleep when a relay connection starts.
+  The register server can first announce a relay with port `0`; sending there
+  raised `OSError` and ended the attempt. `connect_relay()` now ignores unusable
+  addresses, keeps its socket and client id, repeats `C2R_C` with a back-off, and
+  accepts a confirmation for every announced session. The new `wake_timeout`
+  keyword (45 seconds) limits registration and channel setup together; `timeout`
+  still limits the lookup and the reads of the resulting connection.
+- Repeat the lookup every 8 seconds while waiting for a sleeping camera, and
+  follow the camera to another register server.
+- One unreachable candidate address no longer stops the other candidates, and a
+  channel opened by the camera (`D2C_T`) is answered.
+- Close the UDP socket on every failed relay attempt. Candidates that never
+  answer now raise `RegistrationUnavailableError` instead of a plain
+  `TimeoutError`, so HLS also waits 2-5 minutes before retrying them.
+- `Camera` and its helpers no longer reconnect after `RegistrationUnavailableError`,
+  because the wake window already contains the retries. SD-card listing and
+  preview raise it instead of trying their remaining requests.
+- `Camera.close()` ends a relay connection attempt of another thread instead of
+  waiting for it. `connect_relay()` has the new keyword `cancel_event` for this.
+- `UdpBcConnection.close()` tells the camera that the session has ended
+  (`C2D_DISC`) instead of leaving it to the camera's heartbeat timeout. This
+  applies to every UDP connection, including local ones.
+
 ## 0.6.1
 
 README and documentation privacy fix. Release notes prepared on 2026-11-14.

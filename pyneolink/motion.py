@@ -195,7 +195,7 @@ class CameraEvents(Iterator[CameraEvent]):
         reply = self.camera.command(MSG.MOTION_REQUEST)
         if reply.header.response_code != 200:
             self.close()
-            raise ProtocolError(msg.Error.EventStartFailed.format(response_code=reply.header.response_code))
+            raise ProtocolError(msg.Error.EventStartFailed.format(response_code=reply.header.status))
         self._active = True
         self._deadline = None if self.duration is None else time.monotonic() + max(0.0, self.duration)
         self._next_keepalive_at = time.monotonic() + self.keepalive_interval

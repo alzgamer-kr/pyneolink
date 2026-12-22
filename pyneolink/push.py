@@ -33,6 +33,7 @@ from .internal import push_subscription as subscription
 
 DEFAULT_PUSH_STATE_DIR = DEFAULT_STORAGE_DIR
 LOGGER = logging.getLogger(__name__)
+_DETECTED_FROM = " is detected from "
 
 
 class PushError(RuntimeError):
@@ -102,25 +103,41 @@ class PushEvent:
         """Return a deep copy of the complete envelope, or None for older rows."""
         return deepcopy(self.response)
 
+    @property
+    def detected_labels(self) -> tuple[str, ...]:
+        """Labels named in the text of a v1.1 ALARM event, such as Person, Vehicle, and Animal.
+
+        Cameras without push v2 were observed to send the one code ALARM for
+        every detection. Only their alert text differs, as in
+        "Person, Vehicle is detected from <camera name>.". Labels are returned
+        as received, and the camera name is not evaluated. The result is empty
+        for other versions, codes, wordings and languages.
+        """
+        if self.push_version != "v1.1" or self.event_type != "ALARM":
+            return ()
+        names, phrase, _ = (self._text("alert") or "").partition(_DETECTED_FROM)
+        labels = tuple(name.strip() for name in names.split(","))
+        return labels if phrase and all(labels) else ()
+
     def is_people(self) -> bool:
-        """Return True for the observed PEOPLE person-detection event code."""
-        return self.event_type == "PEOPLE"
+        """Return True for the event code PEOPLE or the v1.1 label Person."""
+        return self.event_type == "PEOPLE" or "Person" in self.detected_labels
 
     def is_motion(self) -> bool:
-        """Return True for observed motion codes MD, PEOPLE, or VEHICLE.
+        """Return True for motion codes MD, PEOPLE, VEHICLE, or a v1.1 person, vehicle, or animal label.
 
-        Use ``is_general_motion()`` to match MD alone. Unknown future codes are
-        not guessed to be motion; their original values remain available.
+        Use ``is_general_motion()`` to match MD alone. Unknown future codes and
+        labels are not guessed to be motion; their original values remain available.
         """
-        return self.event_type in ("MD", "PEOPLE", "VEHICLE")
+        return self.event_type == "MD" or self.is_people() or self.is_vehicle() or "Animal" in self.detected_labels
 
     def is_general_motion(self) -> bool:
         """Return True for MD, which does not identify a specific object type."""
         return self.event_type == "MD"
 
     def is_vehicle(self) -> bool:
-        """Return True for the observed VEHICLE detection event code."""
-        return self.event_type == "VEHICLE"
+        """Return True for the event code VEHICLE or the v1.1 label Vehicle."""
+        return self.event_type == "VEHICLE" or "Vehicle" in self.detected_labels
 
     def is_test(self) -> bool:
         """Return True for TEST notifications, not real detection events."""
@@ -458,7 +475,13 @@ class PushClient:
         Opens a short camera session; does not start a watcher. A successful
         creation response does not itself prove notification delivery.
 
-        :return: Accepted, verified, or unconfirmed subscription outcome.
+        A camera without push v2 answers message 522 with 405. It then gets
+        one legacy registration (message 124) with the same receiver;
+        details contain ``protocol="legacy"``. That registration can neither be
+        verified nor removed. A later call renews it if it was accepted, and
+        otherwise asks for push v2 again.
+
+        :return: Accepted, verified, rejected, or unconfirmed subscription outcome.
         :raises PushError: The operation cannot be completed safely.
         """
         try:
@@ -470,11 +493,14 @@ class PushClient:
             )
         except Exception as exc:
             raise _safe_error(exc) from None
-        ok = bool(details.get("subscription_verified") or details.get("listener_created"))
+        ok = any(details.get(key) for key in ("subscription_verified", "listener_created", "registration_accepted"))
         return PushResult("subscribe", details.get("outcome", "subscription-unconfirmed"), ok, details)
 
     def status(self) -> PushResult:
         """Read subscription state with command 526, then close the camera session.
+
+        A legacy registration cannot be queried: the result is unknown with
+        ok=False and the last saved answer in its details, without a connection.
 
         :return: Subscribed/unsubscribed, or unknown with ok=False. This checks
             the listener, not the health of an active FCM connection.
@@ -498,10 +524,12 @@ class PushClient:
 
         Does not disable global push or remove a phone's credentials. A known
         rejected HTTP attempt can be retried explicitly, never automatically.
+        No removal command is known for a legacy registration: the result is
+        unsupported with ok=False, nothing is sent and the saved state is kept.
 
         :param verify: Confirm removal with a short camera session.
         :param retry_rejected: Allow another previously rejected removal request.
-        :return: Removal outcome distinguishing accepted from verified.
+        :return: Removal outcome distinguishing accepted from verified, or unsupported.
         """
         try:
             details = subscription.unsubscribe(
@@ -514,6 +542,8 @@ class PushClient:
             )
         except Exception as exc:
             raise _safe_error(exc) from None
+        if details.get("removal_supported") is False:
+            return PushResult("unsubscribe", "unsupported", False, details)
         if details.get("removal_verified"):
             return PushResult("unsubscribe", "unsubscribed", True, details)
         accepted = bool(details.get("removal_accepted"))

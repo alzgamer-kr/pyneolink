@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import ipaddress
+import math
 import socket
 import struct
 import sys
 import threading
 import time
 from collections import OrderedDict
+from contextlib import suppress
+from dataclasses import dataclass
+from xml.sax.saxutils import escape
 
 from .discovery import (
     DiscoveryHit,
@@ -20,10 +25,19 @@ UDP_ACK_INTERVAL_SECONDS = 0.031
 UDP_HEARTBEAT_INTERVAL_SECONDS = 1.0
 UDP_RESEND_INTERVAL_SECONDS = 0.5
 UDP_SOCKET_BUFFER_BYTES = 4 * 1024 * 1024
+UDP_DISCONNECT_REPEATS = 3
+UDP_DISCONNECT_INTERVAL_SECONDS = 0.02
+RELAY_WAKE_TIMEOUT_SECONDS = 45.0
+# Every C2R_C the register server receives may open another session on the
+# camera, so repeat it slowly. The last delay applies to all further repeats.
+REGISTER_RESEND_DELAYS_SECONDS = (2.0, 3.0, 4.0)
+CANDIDATE_RESEND_INTERVAL_SECONDS = 0.5
+CANDIDATE_SILENCE_SECONDS = 15.0
+LOOKUP_REPEAT_INTERVAL_SECONDS = 8.0
 
 
 class RegistrationUnavailableError(TimeoutError):
-    """The Reolink registration stage could not provide a usable session."""
+    """The camera could not be reached through the Reolink register server."""
 
 
 class UdpBcConnection:
@@ -191,16 +205,33 @@ class UdpBcConnection:
             self._recv_one()
 
     def close(self) -> None:
-        """Stop transport workers and close the UDP socket; safe to repeat."""
-        if self.closed:
-            return
+        """Stop transport workers, tell the camera, and close the socket; safe to repeat."""
         with self._data_ready:
+            if self.closed:
+                return
             self.closed = True
             self._data_ready.notify_all()
         self.stop_receiver()
         self.stop_maintenance()
+        self._send_disconnect()
         if hasattr(self.sock, "close"):
             self.sock.close()
+
+    def _send_disconnect(self) -> None:
+        """Announce the end of the session, which cameras otherwise only notice by timeout.
+
+        Nothing acknowledges the packet, so it is repeated. Closing has to succeed
+        without a network as well, therefore any failure only ends the attempt.
+        """
+        try:
+            xml = f"<P2P><C2D_DISC><cid>{self.client_id}</cid><did>{self.camera_id}</did></C2D_DISC></P2P>"
+            packet = encode_discovery_xml(self.heartbeat_tid, xml)
+            for attempt in range(UDP_DISCONNECT_REPEATS):
+                if attempt:
+                    time.sleep(UDP_DISCONNECT_INTERVAL_SECONDS)
+                self.sock.sendto(packet, self.addr)
+        except Exception:
+            return
 
     def maintain(self) -> None:
         """Run one maintenance pass for retransmissions and heartbeat traffic."""
@@ -554,14 +585,66 @@ def connect_local_direct(
     raise TimeoutError(msg.Error.LocalUdpP2pNoReply)
 
 
-def connect_relay(uid: str, *, timeout: float = 20.0, listen_port: int = 16577, debug: bool = False) -> UdpBcConnection:
+def connect_relay(
+    uid: str,
+    *,
+    timeout: float = 20.0,
+    listen_port: int = 16577,
+    debug: bool = False,
+    wake_timeout: float = RELAY_WAKE_TIMEOUT_SECONDS,
+    cancel_event: threading.Event | None = None,
+) -> UdpBcConnection:
     """Look up a UID and open a registered local, mapped, or relay transport.
 
-    The timeout applies to individual discovery stages, not the complete call.
-    Baichuan login remains the caller's responsibility. Registration-stage
-    failures raise RegistrationUnavailableError for caller-controlled backoff.
+    A battery camera may have to wake up first. Until it does, the register
+    server can answer without a usable address, so the same socket and client id
+    keep waiting until the camera confirms a channel or ``wake_timeout`` ends.
+    Baichuan login remains the caller's responsibility.
+
+    :param uid: Reolink camera UID.
+    :param timeout: Limit of the server lookup and read timeout of the returned
+        connection, in seconds.
+    :param listen_port: Preferred local UDP port; fall back to an ephemeral port.
+    :param debug: Print discovery progress to stderr.
+    :param wake_timeout: Common limit of registration and channel setup in
+        seconds; it starts after the lookup.
+    :param cancel_event: Set this event from another thread to end the lookup or
+        the wait early. It is checked at least every half second, except while a
+        host name is being resolved.
+    :raises RegistrationUnavailableError: The camera could not be reached within
+        ``wake_timeout``, or ``cancel_event`` was set; intended for
+        caller-controlled backoff.
+    :raises TimeoutError: No lookup server returned a register and relay server.
     """
+    if not math.isfinite(wake_timeout) or wake_timeout <= 0:
+        raise ValueError(msg.Error.WakeTimeoutValue)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        return _connect_relay(
+            sock,
+            uid,
+            timeout=timeout,
+            listen_port=listen_port,
+            debug=debug,
+            wake_timeout=wake_timeout,
+            cancel_event=cancel_event,
+        )
+    except BaseException:
+        sock.close()
+        raise
+
+
+def _connect_relay(
+    sock: socket.socket,
+    uid: str,
+    *,
+    timeout: float,
+    listen_port: int,
+    debug: bool,
+    wake_timeout: float,
+    cancel_event: threading.Event | None,
+) -> UdpBcConnection:
+    """Run lookup, registration, and channel setup on a socket owned by the caller."""
     try:
         sock.bind(("", listen_port))
     except OSError:
@@ -569,11 +652,11 @@ def connect_relay(uid: str, *, timeout: float = 20.0, listen_port: int = 16577, 
     sock.settimeout(0.4)
 
     _debug(debug, f"P2P lookup for UID {uid} from UDP port {sock.getsockname()[1]}")
-    lookup = _lookup_with_socket(sock, uid, timeout=timeout, debug=debug)
+    destinations = _lookup_destinations(cancel_event)
+    lookup = _lookup_with_socket(sock, uid, destinations, timeout=timeout, debug=debug, cancel_event=cancel_event)
     reg = _find_in_xml(lookup.xml or "", "reg")
     relay_lookup = _find_in_xml(lookup.xml or "", "relay")
     if not reg or not relay_lookup:
-        sock.close()
         raise TimeoutError(msg.Error.P2pLookupNoServers)
 
     client_id = _client_id()
@@ -585,56 +668,28 @@ def connect_relay(uid: str, *, timeout: float = 20.0, listen_port: int = 16577, 
         f"local={local_ip}:{local_port} cid={client_id}"
     )
     _debug(debug, lookup_detail)
-    reg_xml = (
-        "<P2P><C2R_C>"
-        f"<uid>{uid}</uid>"
-        f"<cli><ip>{local_ip}</ip><port>{local_port}</port></cli>"
-        f"<relay><ip>{relay_lookup[0]}</ip><port>{relay_lookup[1]}</port></relay>"
-        f"<cid>{client_id}</cid><debug>251658240</debug><family>4</family><p>WIN</p><r>3</r>"
-        "</C2R_C></P2P>"
-    )
     _debug(debug, "Registering client address with Reolink register server")
-    try:
-        reply_xml = _retry_discovery(
-            sock, reg_xml, reg, lambda xml: "<R2C_C_R>" in xml, timeout=timeout, debug=debug, label="C2R_C"
-        )
-    except TimeoutError as exc:
-        sock.close()
-        raise RegistrationUnavailableError(str(exc)) from exc
-    sid = _find_int(reply_xml, "sid")
-    relay = _find_in_xml(reply_xml, "relay") or _find_in_xml(reply_xml, "relayt") or relay_lookup
-    candidates = [
-        ("local", _find_in_xml(reply_xml, "dev")),
-        ("map", _find_in_xml(reply_xml, "dmap")),
-        ("relay", relay),
-    ]
-    candidates = [(conn, addr) for conn, addr in candidates if addr]
-    if sid is None or not candidates:
-        sock.close()
-        raise RegistrationUnavailableError(msg.Error.RegisterNoConnectionDetails)
-
-    _debug(
-        debug,
-        f"Register ok: sid={sid} candidates={', '.join(f'{conn}={addr[0]}:{addr[1]}' for conn, addr in candidates)}",
+    registration = _Registration(uid, client_id, (local_ip, local_port), reg, relay_lookup)
+    channel = _open_registered_channel(
+        sock, registration, destinations, wake_timeout=wake_timeout, debug=debug, cancel_event=cancel_event
     )
-    conn_name, final_addr, confirm_xml, heartbeat_tid = _open_registered_channel(
-        sock, sid, client_id, candidates, timeout=timeout, debug=debug
-    )
-    camera_id = _find_int(confirm_xml, "did")
-    if camera_id is None:
-        sock.close()
-        raise TimeoutError(msg.Error.MissingCameraConnectionId)
-
     cfm_xml = (
         "<P2P><C2R_CFM>"
-        f"<sid>{sid}</sid><conn>{conn_name}</conn><rsp>0</rsp><cid>{client_id}</cid><did>{camera_id}</did>"
+        f"<sid>{channel.sid}</sid><conn>{escape(channel.conn)}</conn><rsp>0</rsp>"
+        f"<cid>{client_id}</cid><did>{channel.camera_id}</did>"
         "</C2R_CFM></P2P>"
     )
     for _ in range(3):
-        sock.sendto(encode_discovery_xml(_tid(), cfm_xml), reg)
+        _send_discovery(sock, encode_discovery_xml(_tid(), cfm_xml), channel.register, "C2R_CFM", debug=debug)
 
-    conn = UdpBcConnection(sock, final_addr, client_id, camera_id, timeout=timeout, heartbeat_tid=heartbeat_tid)
-    conn._send_heartbeat()
+    conn = UdpBcConnection(
+        sock, channel.addr, client_id, channel.camera_id, timeout=timeout, heartbeat_tid=channel.heartbeat_tid
+    )
+    try:
+        conn._send_heartbeat()
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -675,31 +730,60 @@ def decode_udp_packet(data: bytes):
     return None
 
 
-def _lookup_with_socket(sock: socket.socket, uid: str, *, timeout: float, debug: bool = False) -> DiscoveryHit:
-    # Reuse the same socket that will later receive relay traffic. This mirrors Neolink's flow.
-    queries = [
-        f"<P2P><C2M_Q><uid>{uid}</uid><ver>3</ver><p>WIN</p></C2M_Q></P2P>",
-        f"<P2P><C2M_Q><uid>{uid}</uid><p>MAC</p></C2M_Q></P2P>",
-    ]
-    destinations = []
+def _lookup_destinations(cancel_event: threading.Event | None = None) -> list[tuple[str, int]]:
+    """Resolve the addresses of all P2P lookup servers."""
     from .discovery import P2P_RELAY_HOSTNAMES
 
+    destinations = []
     for hostname in P2P_RELAY_HOSTNAMES:
+        _raise_if_cancelled(cancel_event)
         try:
             destinations.extend(
                 info[4] for info in socket.getaddrinfo(hostname, 9999, socket.AF_INET, socket.SOCK_DGRAM)
             )
         except OSError:
             pass
+    return destinations
+
+
+def _send_lookup(sock: socket.socket, uid: str, destinations: list[tuple[str, int]], *, debug: bool) -> None:
+    """Ask every lookup server once which servers are responsible for this camera."""
+    queries = [
+        f"<P2P><C2M_Q><uid>{uid}</uid><ver>3</ver><p>WIN</p></C2M_Q></P2P>",
+        f"<P2P><C2M_Q><uid>{uid}</uid><p>MAC</p></C2M_Q></P2P>",
+    ]
+    packets = [encode_discovery_xml(_tid(), query) for query in queries]
+    for dest in destinations:
+        for packet in packets:
+            sock.sendto(packet, dest)
+    _debug(debug, f"Sent C2M_Q to {len(destinations)} P2P server addresses")
+
+
+def _lookup_servers(xml: str) -> tuple[tuple[str, int], tuple[str, int]] | None:
+    """Return the register and relay server of an M2C_Q_R reply if both are usable."""
+    reg = _find_in_xml(xml, "reg")
+    relay = _find_in_xml(xml, "relay")
+    if reg and relay and _is_usable_address(reg) and _is_usable_address(relay):
+        return reg, relay
+    return None
+
+
+def _lookup_with_socket(
+    sock: socket.socket,
+    uid: str,
+    destinations: list[tuple[str, int]],
+    *,
+    timeout: float,
+    debug: bool = False,
+    cancel_event: threading.Event | None = None,
+) -> DiscoveryHit:
+    # Reuse the same socket that will later receive relay traffic. This mirrors Neolink's flow.
     deadline = time.monotonic() + timeout
     sent_at = 0.0
     while time.monotonic() < deadline:
+        _raise_if_cancelled(cancel_event)
         if time.monotonic() - sent_at >= 0.5:
-            packets = [encode_discovery_xml(_tid(), query) for query in queries]
-            for dest in destinations:
-                for packet in packets:
-                    sock.sendto(packet, dest)
-            _debug(debug, f"Sent C2M_Q to {len(destinations)} P2P server addresses")
+            _send_lookup(sock, uid, destinations, debug=debug)
             sent_at = time.monotonic()
         try:
             data, _addr = sock.recvfrom(8192)
@@ -715,7 +799,7 @@ def _lookup_with_socket(sock: socket.socket, uid: str, *, timeout: float, debug:
                 f"reg={_fmt_addr(reg)} relay={_fmt_addr(relay)} t={_fmt_addr(target)}"
             )
             _debug(debug, lookup_reply)
-            if reg and relay:
+            if _lookup_servers(decoded[1]):
                 return DiscoveryHit(
                     uid, target or _addr, xml=decoded[1], raw=data, source="remote:p2p", transport="udp"
                 )
@@ -723,63 +807,197 @@ def _lookup_with_socket(sock: socket.socket, uid: str, *, timeout: float, debug:
     raise TimeoutError(msg.Error.P2pLookupNoReply)
 
 
-def _retry_discovery(
-    sock: socket.socket,
-    xml: str,
-    dest: tuple[str, int],
-    accept,
-    *,
-    timeout: float,
-    debug: bool = False,
-    label: str = "discovery",
-) -> str:
-    deadline = time.monotonic() + timeout
-    sent_at = 0.0
-    while time.monotonic() < deadline:
-        if time.monotonic() - sent_at >= 0.5:
-            sock.sendto(encode_discovery_xml(_tid(), xml), dest)
-            _debug(debug, f"Sent {label} to {dest[0]}:{dest[1]}")
-            sent_at = time.monotonic()
-        try:
-            data, _addr = sock.recvfrom(8192)
-        except (TimeoutError, ConnectionResetError):
-            continue
-        decoded = decode_discovery_packet(data)
-        if decoded and accept(decoded[1]):
-            _debug(debug, f"Accepted {label} reply from {_addr[0]}:{_addr[1]}")
-            return decoded[1]
-    raise TimeoutError(msg.Error.NoAcceptedDiscoveryReply.format(dest=dest))
+@dataclass
+class _Registration:
+    """The C2R_C of one client for one camera; a repeated lookup can change the servers."""
+
+    uid: str
+    client_id: int
+    local: tuple[str, int]
+    register: tuple[str, int]
+    relay: tuple[str, int]
+
+    def packet(self) -> bytes:
+        """Encode the registration for the current servers."""
+        xml = (
+            "<P2P><C2R_C>"
+            f"<uid>{self.uid}</uid>"
+            f"<cli><ip>{self.local[0]}</ip><port>{self.local[1]}</port></cli>"
+            f"<relay><ip>{self.relay[0]}</ip><port>{self.relay[1]}</port></relay>"
+            f"<cid>{self.client_id}</cid><debug>251658240</debug><family>4</family><p>WIN</p><r>3</r>"
+            "</C2R_C></P2P>"
+        )
+        return encode_discovery_xml(_tid(), xml)
+
+
+@dataclass(frozen=True)
+class _RegisteredChannel:
+    """A channel the camera confirmed for one announced session."""
+
+    register: tuple[str, int]
+    sid: int
+    conn: str
+    addr: tuple[str, int]
+    camera_id: int
+    heartbeat_tid: int
+
+
+@dataclass
+class _Probe:
+    """A packet repeated to one address until the camera confirms a channel."""
+
+    label: str
+    packet: bytes
+    addr: tuple[str, int]
+    send_at: float = 0.0
+
+
+class _ChannelOffers:
+    """Sessions and addresses through which one client id may reach the camera.
+
+    Later replies add to earlier ones: the register server can announce several
+    sessions, and a camera that wakes up slowly may confirm any of them.
+    """
+
+    def __init__(self, registration: _Registration, *, debug: bool) -> None:
+        self.client_id = registration.client_id
+        self.registration = registration
+        self.debug = debug
+        self.server_replied = False
+        self.probes: dict[tuple[str, int, str, tuple[str, int]], _Probe] = {}
+        self._sids: dict[int, tuple[str, int]] = {}  # with the register server that announced the session
+        self._client_tid = _tid()
+        self._camera_tids: set[int] = set()
+
+    def add(self, tid: int, xml: str, addr: tuple[str, int]) -> bool:
+        """Merge a register reply or camera request; return whether it offers something new.
+
+        Both peers repeat their packets, so a known session at a known address is
+        not new: it neither proves that the address works nor speeds up its probe.
+        """
+        if "<R2C_T>" in xml or "<R2C_C_R>" in xml:
+            return self._add_register_reply(xml, addr)
+        if "<D2C_T>" in xml:
+            return self._add_camera_request(tid, xml, addr)
+        return False
+
+    def due_probes(self, now: float) -> list[_Probe]:
+        """Return the probes to send now: new ones at once, the others at a fixed interval."""
+        due = [probe for probe in self.probes.values() if now >= probe.send_at]
+        for probe in due:
+            probe.send_at = now + CANDIDATE_RESEND_INTERVAL_SECONDS
+        return due
+
+    def confirmed(self, tid: int, xml: str, addr: tuple[str, int]) -> _RegisteredChannel | None:
+        """Return the channel if this is a D2C_CFM for any announced session."""
+        ids = self._announced_ids(xml) if "<D2C_CFM>" in xml else None
+        if ids is None:
+            return None
+        sid, camera_id, conn = ids
+        _debug(self.debug, f"Accepted D2C_CFM {conn} from {_fmt_addr(addr)} sid={sid} did={camera_id}")
+        # A channel requested by the camera continues with the camera's transaction id.
+        heartbeat_tid = tid if tid in self._camera_tids else self._client_tid
+        return _RegisteredChannel(self._sids[sid], sid, conn, addr, camera_id, heartbeat_tid)
+
+    def _add_register_reply(self, xml: str, addr: tuple[str, int]) -> bool:
+        if _find_int(xml, "cid") not in (None, self.client_id):
+            return False
+        self.server_replied = True
+        sid = _find_int(xml, "sid")
+        rsp = _find_int(xml, "rsp")
+        if sid is None or rsp in (-1, -3):
+            _debug(self.debug, f"Ignoring rejected register reply: sid={sid} rsp={rsp}")
+            return False
+        self._sids[sid] = addr
+        if "<R2C_C_R>" not in xml:
+            return False
+        candidates = _registered_candidates(xml, self.registration.relay)
+        detail = ", ".join(f"{conn}={_fmt_addr(addr)}" for conn, addr in candidates.items())
+        _debug(self.debug, f"Register reply: sid={sid} candidates={detail or 'none usable, camera may be asleep'}")
+        new = False
+        for conn, candidate in candidates.items():
+            probe_xml = (
+                f"<P2P><C2D_T><sid>{sid}</sid><conn>{conn}</conn>"
+                f"<cid>{self.client_id}</cid><mtu>{MTU}</mtu></C2D_T></P2P>"
+            )
+            new |= self._offer("C2D_T", sid, conn, candidate, encode_discovery_xml(self._client_tid, probe_xml))
+        return new
+
+    def _add_camera_request(self, tid: int, xml: str, addr: tuple[str, int]) -> bool:
+        ids = self._announced_ids(xml)
+        if ids is None:
+            return False
+        sid, camera_id, conn = ids
+        accept_xml = (
+            f"<P2P><C2D_A><sid>{sid}</sid><conn>{escape(conn)}</conn>"
+            f"<cid>{self.client_id}</cid><did>{camera_id}</did><mtu>{MTU}</mtu></C2D_A></P2P>"
+        )
+        self._camera_tids.add(tid)
+        return self._offer("C2D_A", sid, conn, addr, encode_discovery_xml(tid, accept_xml))
+
+    def _offer(self, tag: str, sid: int, conn: str, addr: tuple[str, int], packet: bytes) -> bool:
+        """Repeat this packet from now on; return whether its session or address is new."""
+        key = tag, sid, conn, addr
+        known = self.probes.get(key)
+        if known is not None:
+            known.packet = packet  # The camera may have changed its transaction id.
+            return False
+        self.probes[key] = _Probe(f"{tag} {conn}", packet, addr)
+        return True
+
+    def _announced_ids(self, xml: str) -> tuple[int, int, str] | None:
+        """Return sid, did, and conn of a camera packet for this client and an announced session."""
+        sid = _find_int(xml, "sid")
+        camera_id = _find_int(xml, "did")
+        conn = _find_text(xml, "conn")
+        if _find_int(xml, "cid") != self.client_id or sid not in self._sids or camera_id is None or not conn:
+            return None
+        return sid, camera_id, conn
 
 
 def _open_registered_channel(
     sock: socket.socket,
-    sid: int,
-    client_id: int,
-    candidates: list[tuple[str, tuple[str, int]]],
+    registration: _Registration,
+    destinations: list[tuple[str, int]],
     *,
-    timeout: float,
-    debug: bool = False,
-) -> tuple[str, tuple[str, int], str, int]:
-    deadline = time.monotonic() + timeout
-    sent_at = 0.0
-    heartbeat_tid = _tid()
-    packets = [
-        (
-            conn,
-            addr,
-            encode_discovery_xml(
-                heartbeat_tid,
-                f"<P2P><C2D_T><sid>{sid}</sid><conn>{conn}</conn><cid>{client_id}</cid><mtu>{MTU}</mtu></C2D_T></P2P>",
-            ),
-        )
-        for conn, addr in candidates
-    ]
-    while time.monotonic() < deadline:
-        if time.monotonic() - sent_at >= 0.5:
-            for conn, addr, packet in packets:
-                sock.sendto(packet, addr)
-                _debug(debug, f"Sent C2D_T {conn} to {addr[0]}:{addr[1]}")
-            sent_at = time.monotonic()
+    wake_timeout: float,
+    debug: bool,
+    cancel_event: threading.Event | None,
+) -> _RegisteredChannel:
+    """Register and probe every offered address until the camera confirms a channel.
+
+    Registration and probing share one loop because a sleeping camera is announced
+    before it is reachable. C2R_C is repeated only while no usable address is known,
+    or after nothing new was offered and the known addresses stayed silent. So is the
+    lookup, because a camera can wake up at another register server.
+    """
+    offers = _ChannelOffers(registration, debug=debug)
+    servers = registration.register, registration.relay
+    known_registers = {registration.register}
+    registrations = 0
+    offered_at: float | None = None
+    register_at = time.monotonic()
+    lookup_at = register_at + LOOKUP_REPEAT_INTERVAL_SECONDS
+    deadline = register_at + wake_timeout
+    sock.settimeout(0.1)
+    while (now := time.monotonic()) < deadline:
+        _raise_if_cancelled(cancel_event)
+        if offered_at is not None and now - offered_at >= CANDIDATE_SILENCE_SECONDS:
+            _debug(debug, "Offered addresses stayed silent; registering again")
+            offered_at, register_at = None, now
+        if offered_at is None and now >= lookup_at:
+            lookup_at = now + LOOKUP_REPEAT_INTERVAL_SECONDS
+            with suppress(OSError):  # The registration can still succeed without it.
+                _send_lookup(sock, registration.uid, destinations, debug=debug)
+        if offered_at is None and now >= register_at:
+            registration.register, registration.relay = servers
+            sock.sendto(registration.packet(), registration.register)
+            _debug(debug, f"Sent C2R_C to {_fmt_addr(registration.register)}")
+            delays = REGISTER_RESEND_DELAYS_SECONDS
+            register_at = now + delays[min(registrations, len(delays) - 1)]
+            registrations += 1
+        for probe in offers.due_probes(now):
+            _send_discovery(sock, probe.packet, probe.addr, probe.label, debug=debug)
         try:
             data, addr = sock.recvfrom(8192)
         except (TimeoutError, ConnectionResetError):
@@ -787,17 +1005,66 @@ def _open_registered_channel(
         decoded = decode_discovery_packet(data)
         if not decoded:
             continue
-        _reply_tid, xml = decoded
-        if "<D2C_CFM>" not in xml:
+        if "<M2C_Q_R>" in decoded[1]:
+            servers = _lookup_servers(decoded[1]) or servers
+            # Only an unknown server is asked at once, so contradicting replies cannot add up.
+            if servers[0] not in known_registers:
+                _debug(debug, f"Lookup names another register server {_fmt_addr(servers[0])}")
+                known_registers.add(servers[0])
+                registrations, register_at = 0, now
             continue
-        cid = _find_int(xml, "cid")
-        reply_sid = _find_int(xml, "sid")
-        did = _find_int(xml, "did")
-        conn = _find_text(xml, "conn")
-        if cid == client_id and reply_sid == sid and did is not None and conn:
-            _debug(debug, f"Accepted D2C_CFM {conn} from {addr[0]}:{addr[1]} did={did}")
-            return conn, addr, xml, heartbeat_tid
-    raise TimeoutError(msg.Error.RegisteredConnectionNoReply)
+        channel = offers.confirmed(*decoded, addr)
+        if channel is not None:
+            return channel
+        if offers.add(*decoded, addr):
+            offered_at = now
+    if offers.probes:
+        error = msg.Error.RegisteredConnectionNoReply
+    elif offers.server_replied:
+        error = msg.Error.RegisterNoConnectionDetails
+    else:
+        error = msg.Error.RegisterNoReply
+    raise RegistrationUnavailableError(error.format(seconds=wake_timeout))
+
+
+def _registered_candidates(xml: str, relay_lookup: tuple[str, int]) -> dict[str, tuple[str, int]]:
+    """Return the usable addresses of an R2C_C_R reply by connection type.
+
+    ``relayt`` or the lookup relay stand in for a relay without an address. Nothing
+    replaces a relay with port 0: the camera has not reached that one yet.
+    """
+    addresses = {
+        "local": _find_in_xml(xml, "dev"),
+        "map": _find_in_xml(xml, "dmap"),
+        "relay": _find_in_xml(xml, "relay") or _find_in_xml(xml, "relayt") or relay_lookup,
+    }
+    return {conn: addr for conn, addr in addresses.items() if addr and _is_usable_address(addr)}
+
+
+def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
+    """End a relay connection attempt that its caller no longer wants."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise RegistrationUnavailableError(msg.Error.RelayConnectCancelled)
+
+
+def _is_usable_address(addr: tuple[str, int]) -> bool:
+    """Return whether packets can be sent to a peer at this announced address."""
+    host, port = addr
+    try:
+        ip = ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    return 0 < port < 65536 and not (ip.is_unspecified or ip.is_loopback)
+
+
+def _send_discovery(sock: socket.socket, packet: bytes, addr: tuple[str, int], label: str, *, debug: bool) -> None:
+    """Send one repeatable packet; an unreachable address must not stop the others."""
+    try:
+        sock.sendto(packet, addr)
+    except OSError as exc:
+        _debug(debug, f"Could not send {label} to {_fmt_addr(addr)}: {type(exc).__name__}: {exc}")
+    else:
+        _debug(debug, f"Sent {label} to {_fmt_addr(addr)}")
 
 
 def _find_in_xml(xml: str, tag: str) -> tuple[str, int] | None:

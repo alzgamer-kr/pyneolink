@@ -89,6 +89,8 @@ connect_relay(uid)
 
 This opens a UDP P2P channel through the Reolink register/relay infrastructure. The result is also a `UdpBcConnection`.
 
+After the UID lookup, a sleeping battery camera gets up to 45 seconds to wake up and confirm the channel. `close()` from another thread ends this wait. See "Sleeping Cameras" in [UDP P2P Transport](05-udp-p2p-transport.md).
+
 After success, state is updated with `transport="udp-relay"`.
 
 ## `ensure_connected()`
@@ -124,7 +126,7 @@ change camera behavior.
 2. `connect()`
 3. `login()`
 
-It is used when an operation receives timeout/EOF/OSError conditions, for example during battery polling or after an interrupted SD-card download.
+It is used when an operation receives timeout/EOF/OSError conditions, for example during battery polling or after an interrupted SD-card download. A `RegistrationUnavailableError` is passed on instead: the relay connection has already waited and retried for its whole wake window.
 
 ## Online Lease
 

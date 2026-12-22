@@ -35,7 +35,7 @@ class Ptz:
             reconnect_retries=0,
         )
         if reply.header.response_code != 200:
-            raise ProtocolError(msg.Error.PtzPresetListFailed.format(response_code=reply.header.response_code))
+            raise ProtocolError(msg.Error.PtzPresetListFailed.format(response_code=reply.header.status))
         return _parse_preset_list(reply.xml_root)
 
     def goto_preset(self, preset_id: int | str) -> None:
@@ -57,7 +57,7 @@ class Ptz:
             reconnect_retries=0,
         )
         if reply.header.response_code != 200:
-            raise ProtocolError(msg.Error.PtzPresetRecallFailed.format(response_code=reply.header.response_code))
+            raise ProtocolError(msg.Error.PtzPresetRecallFailed.format(response_code=reply.header.status))
 
     def _resolve_preset_id(self, preset_id: int | str) -> int:
         if not isinstance(preset_id, str):

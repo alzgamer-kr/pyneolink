@@ -5,6 +5,7 @@ import time
 
 from .core.bc import ProtocolError
 from .core.const import MSG, msg, payloads
+from .core.udp_transport import RegistrationUnavailableError
 from .internal.battery import normalize_mode, parse_battery_xml
 
 
@@ -56,7 +57,7 @@ class Battery:
         """
         reply = self._request(mode=mode)
         if reply.header.response_code != 200:
-            raise ProtocolError(msg.Error.BatteryInfoFailed.format(response_code=reply.header.response_code))
+            raise ProtocolError(msg.Error.BatteryInfoFailed.format(response_code=reply.header.status))
         return BatteryInfo(parse_battery_xml(reply.xml_root))
 
     def watch(
@@ -90,6 +91,8 @@ class Battery:
             for attempt in range(retries + 1):
                 try:
                     return self.camera.command(MSG.BATTERY, extension=extension)
+                except RegistrationUnavailableError:
+                    raise  # The wake window has already repeated the attempt.
                 except (TimeoutError, EOFError, OSError):
                     if attempt >= retries:
                         raise
@@ -180,6 +183,8 @@ class BatteryInfoUpdates:
             if not self.closed:
                 try:
                     self.battery.keepalive()
+                except RegistrationUnavailableError:
+                    raise  # The wake window has already repeated the attempt.
                 except (TimeoutError, EOFError, OSError):
                     self.battery.camera.reconnect()
 

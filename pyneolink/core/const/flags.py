@@ -21,6 +21,8 @@ class MSG_CLASS(IntEnum):
     MODERN = 0x6414
     FILE_DOWNLOAD = 0x6482
     MODERN_ZERO = 0x0000
+    # Upper half of a negative int32 status, not a class chosen by the camera.
+    NEGATIVE_STATUS = 0xFFFF
 
 
 class BCMEDIA(IntEnum):

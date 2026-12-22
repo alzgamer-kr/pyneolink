@@ -24,9 +24,11 @@ def normalize_event(data: Mapping[str, object]) -> dict[str, object]:
     Preserve timestamps as received. Unknown versions are rejected explicitly;
     this probe does not silently label every notification as a motion event.
     No raw payload, image URL, notification body or credentials are returned.
+    Version v1.1 was observed after a legacy registration (message 124) and
+    uses the field names of v2.
     """
     version = data.get("pushVersion")
-    if version not in ("v2", "v2a", "system"):
+    if version not in ("v1.1", "v2", "v2a", "system"):
         raise ValueError("Unsupported or missing pushVersion")
     fields = {
         "camera_uid": "uid",
@@ -36,7 +38,7 @@ def normalize_event(data: Mapping[str, object]) -> dict[str, object]:
         "server_time_raw": "serverPushTime",
         "event_id": "id",
     }
-    if version == "v2":
+    if version in ("v1.1", "v2"):
         fields.update(
             camera_uid="UID",
             event_type="ALMTYPE",
@@ -69,6 +71,25 @@ def legacy_payload(token: str, client_id: str) -> bytes:
     for tag, value in (("token", token), ("phoneType", "reo_fcm"), ("clientID", client_id)):
         ET.SubElement(push, tag).text = value
     return ET.tostring(body, encoding="utf-8", xml_declaration=True)
+
+
+def parse_register_handle(payload: bytes) -> int:
+    """Return the registerHandle of the single PushRspInfo in a reply to 124.
+
+    Zero was observed for accepted requests; neolink documents a reply with -1.
+    The reply also contains the camera uid and a key. Neither is returned, and
+    error messages never contain payload values.
+    """
+    if not payload or len(payload) > 65536 or b"<!DOCTYPE" in payload.upper():
+        raise ValueError("Unexpected push registration reply")
+    root = ET.fromstring(payload)
+    handles = root.findall("PushRspInfo/registerHandle")
+    if root.tag != "body" or len(root.findall("PushRspInfo")) != 1 or len(handles) != 1 or len(handles[0]):
+        raise ValueError("Expected one PushRspInfo/registerHandle field")
+    value = (handles[0].text or "").strip()
+    if not re.fullmatch(r"-?[0-9]{1,10}", value):
+        raise ValueError("Expected an integer registerHandle")
+    return int(value)
 
 
 def register_legacy(

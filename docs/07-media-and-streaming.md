@@ -129,14 +129,24 @@ The playlist uses active in-memory segments and gives a timeshift behavior: the 
 
 ## Snapshot
 
-`Camera.snapshot(out=None)`:
+`Camera.snapshot(out=None, quality="high", channel_id=None)`:
 
-1. requests the camera's standard JPEG snapshot;
+1. requests a JPEG snapshot, `high` from the main stream or `low` from the sub stream;
 2. sends `MSG.SNAP` with a snapshot payload and channel extension;
 3. reads XML metadata with file name and expected picture size;
 4. reads binary snapshot payloads until response code `201`;
 5. validates size when the camera reported it;
 6. returns bytes or writes a JPEG file when `out` is provided.
+
+`channel_id` defaults to the configured channel and is used in the message header, the extension, and the payload. An unknown quality or a channel outside 0 through 255 raises `ValueError` before the camera is contacted.
+
+Observed on a TrackMix LTE, whose `Support` data reports `channelNum` 2, unless stated otherwise:
+
+- channel `1` in header, extension, and payload returned the picture of the tele lens;
+- `logicChannel` `1` on channel `0` was accepted but returned the wide-angle picture again;
+- `low` returned 896x512 pictures of about 85-106 KB instead of 3840x2160 pictures of about 1.6 MB;
+- a Go Ranger PT accepted `low` as well but returned the same picture of about 1.3 MB as for `high`;
+- right after wake-up the first request can be rejected with response `400`, and the next one succeeds. `snapshot()` reports the rejection as `ProtocolError` and does not repeat the request.
 
 ## Local Recording
 

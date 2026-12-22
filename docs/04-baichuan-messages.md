@@ -38,9 +38,18 @@ Important classes:
 - `MSG_CLASS.MODERN = 0x6414`: normal XML commands;
 - `MSG_CLASS.FILE_DOWNLOAD = 0x6482`: SD-card file download;
 - `MSG_CLASS.FILE_REPLAY = 0x6512`: replay/download path on some cameras;
-- `MSG_CLASS.MODERN_ZERO = 0x0000`: some camera replies.
+- `MSG_CLASS.MODERN_ZERO = 0x0000`: some camera replies;
+- `MSG_CLASS.NEGATIVE_STATUS = 0xffff`: the upper half of a negative status, not a class of its own.
 
-For modern/file/replay messages, the header includes `payload_offset`. It is the length of the extension block before the main payload.
+For modern/file/replay messages, and for replies with a negative status, the header includes `payload_offset`. It is the length of the extension block before the main payload.
+
+### Negative Status
+
+`response_code` and `msg_class` are adjacent. In one observed reply to message `124` these four bytes were `ee d8 ff ff`. Read as one little-endian `int32` this is `-10002`; read as two separate fields it is `55534` and `0xffff`. PyNeolink treats class `0xffff` as the sign extension of such a status, reads the `payload_offset` that follows it, and so consumes the frame completely and stays in sync with the next one.
+
+`Header.status` returns the signed value (`200`, `405`, `-10002`), which is also the number in error messages such as `Battery info failed with response -10002`. `Header.response_code` and `Header.msg_class` keep returning the raw 16-bit fields.
+
+The body layout of a negative reply is inferred, not confirmed by a decoded capture. The reply was seen only before the parser supported it and could not be reproduced afterwards. Its body length of 184 bytes is exactly that of the `PushRspInfo` document in neolink's `dissector/messages.md` with `registerHandle` `-1`, a 16-character `uid`, and a 4-character `uidKey`; a decoded success reply with `registerHandle` `0` had 183 bytes. The meaning of `-10002` is unknown.
 
 ## Message IDs
 

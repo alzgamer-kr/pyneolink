@@ -73,7 +73,7 @@ The useful reply contains:
 - camera/client ids;
 - NAT mapping information.
 
-Incomplete replies without `reg`/`relay` are ignored.
+Incomplete replies without `reg`/`relay` are ignored. So are replies whose `reg` or `relay` address has port `0` or is unspecified or loopback.
 
 ## Register Server
 
@@ -84,7 +84,23 @@ The expected reply is `R2C_C_R`, which provides:
 - `sid`;
 - local camera address candidate;
 - mapped public address candidate;
-- relay or relay-t address.
+- relay or relay-t address; the relay from the lookup is used if the reply contains neither.
+
+### Sleeping Cameras
+
+A battery camera that sleeps between sessions has to wake up before it can be reached. Observed with a TrackMix LTE: while the camera is still asleep, the register server can answer `C2R_C` with an `R2C_C_R` whose relay has port `0`. No packet can be sent there; the send fails with `EINVAL`.
+
+Registration and candidate selection therefore share one bounded wait on the same socket and client id. `connect_relay(uid, wake_timeout=45.0)` limits it; the window starts after the lookup.
+
+- Addresses with port `0`, unspecified or loopback addresses, and replies with `rsp` `-1` or `-3` are ignored.
+- `C2R_C` is repeated after 2, 3, and then every 4 seconds, and only until a usable address is known. Every `C2R_C` that arrives may open another session on the camera: three quick ones were answered with three different `sid` values.
+- The lookup is repeated every 8 seconds, also only until a usable address is known, because its answer can change while the camera wakes up. An unknown register server is asked at once, one that was named before with the next regular `C2R_C`, always with the same socket and client id. Observed with a Go Ranger PT with weak reception: one connection came up 42 seconds after the start, after the lookup had named another register server; in a wait that failed, three register servers were named in turn.
+- Later replies add candidates to the earlier ones.
+- If the known candidates stay silent for 15 seconds, the client registers again within the same window, with the same back-off, until something new is offered. A repeated reply with a known session and address does not restart the 15 seconds.
+- When the window ends, `RegistrationUnavailableError` (a `TimeoutError`) is raised and the socket is closed. HLS uses this type for its slow retry pacing.
+- `connect_relay(uid, cancel_event=event)` ends the lookup or the wait with the same error as soon as another thread sets the event. `Camera.close()` does this, so it does not have to wait for the end of the window.
+
+The window already contains the retries. `Camera` and its helpers therefore do not reconnect once more after `RegistrationUnavailableError`, and helpers that try several requests, such as the SD-card listing and preview, stop at the first one. Loops with their own retry parameters, such as `reconnect_retries` of an SD-card download, open a new window for every retry. A single connection attempt can take longer than the window: the local probe (2 seconds) and the lookup (20 seconds) come before it.
 
 ## Candidate Selection
 
@@ -94,11 +110,13 @@ The code builds a candidate list:
 - map;
 - relay.
 
-It sends `C2D_T` to every candidate.
+It sends `C2D_T` to every new candidate at once and repeats it every 0.5 seconds. An address that cannot be sent to does not stop the others.
 
-The first valid `D2C_CFM` with the expected `cid`, `sid`, `did`, and `conn` wins.
+The first valid `D2C_CFM` with the expected `cid`, `did`, and `conn` wins. Its `sid` may be any of those announced for this client id, not only the latest one.
 
-After that, `C2R_CFM` is sent to the register server and a `UdpBcConnection` is created.
+A camera can also open the channel itself with `D2C_T`. As in neolink, this is answered with `C2D_A`, which is repeated every 0.5 seconds until the camera sends `D2C_CFM`; the connection then keeps using the transaction id of the `D2C_T`. A repeated `D2C_T` causes no extra packet, so two peers that answer each other cannot start a packet storm.
+
+After that, `C2R_CFM` is sent to the register server that announced this `sid`, and a `UdpBcConnection` is created.
 
 ## `UdpBcConnection`
 
@@ -111,6 +129,8 @@ This class makes the UDP channel behave like a socket:
 - `close()`.
 
 Baichuan code does not need to know whether it is using TCP or UDP: `recv_message(sock, cipher)` works with both a TCP socket and `UdpBcConnection`.
+
+`close()` sends `C2D_DISC` with `cid` and `did` before it closes the socket. Without it the camera notices the end of a session only through its heartbeat timeout. The packet is not acknowledged, so it is sent three times within about 40 milliseconds; a failure never prevents closing. Its effect on how soon a battery camera sleeps again was not measured.
 
 ## Data Chunks
 

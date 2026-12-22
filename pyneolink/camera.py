@@ -26,12 +26,17 @@ from .core.crypto import Cipher, make_aes_key, md5_hex
 from .core.discovery import local_discover, remote_uid_lookup
 from .core.state import ConnectionState
 from .core.storage import DEFAULT_STORAGE_DIR, connection_state_path
-from .core.udp_transport import UdpBcConnection, connect_local_direct, connect_relay
+from .core.udp_transport import (
+    RegistrationUnavailableError,
+    UdpBcConnection,
+    connect_local_direct,
+    connect_relay,
+)
 from .motion import Motion
 from .ptz import Ptz
 from .core.xmlutil import xml_to_dict
 from .internal.camera import CameraOnlineLease, redact_sensitive, split_address, stream_params
-from .internal.snapshot import parse_snapshot_info, snapshot_output_path
+from .internal.snapshot import parse_snapshot_info, snapshot_channel, snapshot_output_path, snapshot_stream_type
 from .recorder import StreamRecorder
 from .sd_card import SdCard
 from .settings import Settings
@@ -123,6 +128,7 @@ class Camera(AbstractContextManager["Camera"]):
         self.debug = debug
         self._online_required = 0
         self._close_generation = 0
+        self._connect_cancel = threading.Event()
         self._send_lock = threading.RLock()
         self._reconnect_lock = threading.RLock()
         self._dispatch_lock = threading.RLock()
@@ -154,6 +160,7 @@ class Camera(AbstractContextManager["Camera"]):
 
     def connect(self) -> None:
         """Open a transport connection to the camera."""
+        cancel_event = self._connect_cancel = threading.Event()
         if (
             self.config.uid
             and not self.config.address
@@ -181,7 +188,12 @@ class Camera(AbstractContextManager["Camera"]):
         if len(resolved) == 3 and resolved[2] == "udp-relay":
             if not self.config.uid:
                 raise ValueError(msg.Error.UdpRelayRequiresUid)
-            self.sock = connect_relay(self.config.uid, timeout=max(self.timeout, 20.0), debug=self.debug)
+            self.sock = connect_relay(
+                self.config.uid,
+                timeout=max(self.timeout, 20.0),
+                debug=self.debug,
+                cancel_event=cancel_event,
+            )
             self.connected_address = self.sock.addr
             if self.state:
                 self.state.update_address(
@@ -198,13 +210,23 @@ class Camera(AbstractContextManager["Camera"]):
             self.state.update_address(self.config.name, f"{host}:{port}", uid=self.config.uid, transport="tcp")
 
     def close(self) -> None:
-        """Close the current transport connection and clear login state."""
-        with self._reconnect_lock:
+        """Close the current transport connection and clear login state.
+
+        A relay connection attempt of another thread ends early with
+        ``RegistrationUnavailableError``.
+        """
+        self._connect_cancel.set()
+        # The other thread holds the lock during its attempt and may only be about to start it.
+        while not self._reconnect_lock.acquire(timeout=0.1):
+            self._connect_cancel.set()
+        try:
             self._close_generation += 1
             self._close_transport()
             self.stop_dispatcher()
             self.login_xml = ""
             self._reset_session_readiness()
+        finally:
+            self._reconnect_lock.release()
 
     def _close_transport(self) -> None:
         self._dispatch_stop.set()
@@ -436,7 +458,7 @@ class Camera(AbstractContextManager["Camera"]):
         self._send(encode_modern(MSG.LOGIN, msg_num, payload, channel_id=self.config.channel_id, cipher=self.cipher))
         modern = self._recv()
         if modern.header.response_code != 200:
-            raise ProtocolError(msg.Error.LoginFailed.format(response_code=modern.header.response_code))
+            raise ProtocolError(msg.Error.LoginFailed.format(response_code=modern.header.status))
         self.login_xml = modern.xml_text or ""
         device_type = (find_text(modern.xml_root, "type") or "").casefold()
         self._session_readiness_required = device_type in BATTERY_CAMERA_TYPES
@@ -503,8 +525,14 @@ class Camera(AbstractContextManager["Camera"]):
         out: str | Path | None = None,
         retry_on_timeout: bool = True,
         reconnect_retries: int = 1,
+        quality: str = "high",
+        channel_id: int | None = None,
     ) -> bytes | Path:
         """Capture a JPEG snapshot.
+
+        Take pictures of several lenses one after the other. This method does not
+        separate the image packets of parallel requests, so parallel snapshots on
+        one camera would mix them.
 
         :param out: Optional file path or directory. When omitted, bytes are
             returned. When a directory is provided, the camera file name is used.
@@ -512,13 +540,23 @@ class Camera(AbstractContextManager["Camera"]):
             when the current UDP session times out.
         :param reconnect_retries: Number of reconnect attempts for stale snapshot
             sessions. The default retries once.
+        :param quality: `high` for the main-stream picture or `low` for the
+            smaller sub-stream picture.
+        :param channel_id: Optional channel override, such as the second lens of
+            a dual-lens camera. Defaults to the camera config channel.
+        :raises ValueError: The quality is neither `high` nor `low`, or the channel
+            is not an integer from 0 through 255.
         """
+        stream_type = snapshot_stream_type(quality)
+        channel_id = snapshot_channel(self.config.channel_id if channel_id is None else channel_id)
         attempts = max(0, reconnect_retries if retry_on_timeout else 0) + 1
         close_generation = self._close_generation
         last_error: BaseException | None = None
         for attempt in range(attempts):
             try:
-                return self._snapshot_once(out=out)
+                return self._snapshot_once(out=out, stream_type=stream_type, channel_id=channel_id)
+            except RegistrationUnavailableError:
+                raise  # The wake window has already repeated the attempt.
             except (TimeoutError, EOFError, ConnectionError, InterruptedMessageError, MessageQueueOverflow) as exc:
                 last_error = exc
                 if attempt >= attempts - 1 or self._close_generation != close_generation:
@@ -534,6 +572,8 @@ class Camera(AbstractContextManager["Camera"]):
         self,
         *,
         out: str | Path | None,
+        stream_type: str,
+        channel_id: int,
     ) -> bytes | Path:
         def matches_snapshot(message, sent_msg_num: int) -> bool:
             return message.header.msg_id == MSG.SNAP and (
@@ -542,17 +582,15 @@ class Camera(AbstractContextManager["Camera"]):
 
         with self.request_messages(
             MSG.SNAP,
-            payloads.snapshot.format(
-                channel_id=self.config.channel_id,
-                stream_type="main",
-            ),
-            extension=payloads.extension.format(channel_id=self.config.channel_id),
+            payloads.snapshot.format(channel_id=channel_id, stream_type=stream_type),
+            extension=payloads.extension.format(channel_id=channel_id),
+            channel_id=channel_id,
             matcher=matches_snapshot,
             maxsize=4096,
         ) as replies:
             info = replies.recv(timeout=self.timeout)
             if info.header.response_code != 200:
-                raise ProtocolError(msg.Error.SnapshotInfoFailed.format(response_code=info.header.response_code))
+                raise ProtocolError(msg.Error.SnapshotInfoFailed.format(response_code=info.header.status))
 
             file_name, expected_size = parse_snapshot_info(info.xml_root)
             data = bytearray()
@@ -563,7 +601,7 @@ class Camera(AbstractContextManager["Camera"]):
                 if reply.header.response_code == 201:
                     break
                 if reply.header.response_code != 200:
-                    raise ProtocolError(msg.Error.SnapshotDataFailed.format(response_code=reply.header.response_code))
+                    raise ProtocolError(msg.Error.SnapshotDataFailed.format(response_code=reply.header.status))
 
         if expected_size is not None and len(data) != expected_size:
             raise ProtocolError(
@@ -691,6 +729,8 @@ class Camera(AbstractContextManager["Camera"]):
                     maxsize=10,
                 ) as replies:
                     return replies.recv(timeout=self.timeout)
+            except RegistrationUnavailableError:
+                raise  # The wake window has already repeated the attempt.
             except (TimeoutError, EOFError, OSError, InterruptedMessageError, MessageQueueOverflow) as exc:
                 last_error = exc
                 if attempt >= attempts - 1 or self._close_generation != close_generation:
@@ -758,7 +798,7 @@ class Camera(AbstractContextManager["Camera"]):
         ) as replies:
             reply_msg = replies.recv(timeout=self.timeout)
             if reply_msg.header.response_code != 200:
-                raise ProtocolError(msg.Error.StreamStartFailed.format(response_code=reply_msg.header.response_code))
+                raise ProtocolError(msg.Error.StreamStartFailed.format(response_code=reply_msg.header.status))
             self.binary_msg_nums.add(replies.msg_num)
             return replies.msg_num
 
@@ -784,7 +824,7 @@ class Camera(AbstractContextManager["Camera"]):
             except TimeoutError:
                 return
             if reply_msg.header.response_code not in (0, 200) and self.debug:
-                print(msg.Log.StreamStopReturned.format(response_code=reply_msg.header.response_code))
+                print(msg.Log.StreamStopReturned.format(response_code=reply_msg.header.status))
 
     def continue_preview(
         self,
@@ -838,7 +878,9 @@ class Camera(AbstractContextManager["Camera"]):
 
         The stream and every concurrent helper share this camera's dispatcher.
         Recoverable failures replace the transport session and re-register the
-        stream route without exposing session management to callers.
+        stream route without exposing session management to callers. A
+        ``RegistrationUnavailableError`` ends the stream so that callers can wait
+        before they try to wake the camera again.
         """
         close_generation = self._close_generation
         with self.require_online():
@@ -847,6 +889,8 @@ class Camera(AbstractContextManager["Camera"]):
                     self.ensure_connected()
                     yield from self._read_stream_payloads_dispatched(stream, stall_timeout=stall_timeout)
                     return
+                except RegistrationUnavailableError:
+                    raise  # The wake window has already repeated the attempt.
                 except RECOVERABLE_STREAM_ERRORS as exc:
                     if self._close_generation != close_generation:
                         return
@@ -877,7 +921,7 @@ class Camera(AbstractContextManager["Camera"]):
             close_generation = self._close_generation
             start_reply = replies.recv(timeout=self.timeout)
             if start_reply.header.response_code != 200:
-                raise ProtocolError(msg.Error.StreamStartFailed.format(response_code=start_reply.header.response_code))
+                raise ProtocolError(msg.Error.StreamStartFailed.format(response_code=start_reply.header.status))
             self.binary_msg_nums.add(msg_num)
             next_keepalive_at = time.monotonic() + 0.75
             last_payload_at = time.monotonic()

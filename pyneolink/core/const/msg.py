@@ -19,12 +19,20 @@ class Error(StrEnum):
     UdpBaichuanTimeout = "Timed out waiting for UDP Baichuan data"
     LocalUdpP2pNoReply = "No accepted local UDP P2P reply from camera"
     P2pLookupNoServers = "Reolink P2P lookup did not return register/relay servers"
-    RegisterNoConnectionDetails = "Reolink register did not return connection details"
-    MissingCameraConnectionId = "Connection did not return a camera connection id"
+    RegisterNoReply = "Reolink register did not answer within {seconds:g} seconds"
+    RegisterNoConnectionDetails = (
+        "Reolink register returned no usable camera address within {seconds:g} seconds; "
+        "the camera may be asleep or offline"
+    )
     P2pLookupNoReply = "No Reolink P2P lookup reply with register/relay servers"
-    RegisteredConnectionNoReply = "No accepted C2D_T/D2C_CFM reply from registered connection candidates"
+    RegisteredConnectionNoReply = (
+        "No accepted C2D_T/D2C_CFM reply from registered connection candidates within {seconds:g} seconds"
+    )
+    WakeTimeoutValue = "wake_timeout must be a positive finite number of seconds"
+    RelayConnectCancelled = "The relay connection attempt was cancelled"
     HlsRequiresH264OrH265 = "HLS requires H264 or H265 camera video"
     InvalidQuality = 'quality must be "high" or "low"'
+    ChannelIdValue = "channel_id must be an integer from 0 through 255"
     NoReadableVideoFrames = "BCMedia stream did not contain readable video frames"
     SelectOneCamera = "Specify --camera when the config has zero or multiple cameras"
     SdReplayNeedsNameAndStart = "Replay download needs file name and startTime"
@@ -80,7 +88,6 @@ class Error(StrEnum):
     NoCameraNamed = "No camera named {name!r}"
     NoCameraNamedWithAvailable = "No camera named {name!r}. Available cameras: {available}"
     InvalidBaichuanMagic = "Invalid Baichuan magic 0x{magic:08x}"
-    NoAcceptedDiscoveryReply = "No accepted discovery reply from {dest}"
     FfmpegNoOutput = "ffmpeg created no output from {frames} {codec} frames"
     SdBestAttemptMismatch = (
         "Best attempt {label} downloaded {written} bytes, expected {expected_size} bytes. Tried: {attempts}"

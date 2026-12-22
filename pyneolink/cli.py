@@ -38,6 +38,13 @@ def _parse_preset_selector(value: str) -> int | str:
         return value
 
 
+def _parse_channel_id(value: str) -> int:
+    """Reject an invalid channel while parsing, before the command wakes up a camera."""
+    if value.isdecimal() and int(value) <= 255:
+        return int(value)
+    raise argparse.ArgumentTypeError(msg.Error.ChannelIdValue)
+
+
 def _print_push_event(event: PushEvent, *, json_output: bool, full_response: bool) -> None:
     """Print the same event representation for read and watch, flushing each line.
 
@@ -216,6 +223,14 @@ class CLI:
         self.add_common_options(snapshot)
         self.add_camera_option(snapshot)
         snapshot.add_argument("-out", "--out", required=True, help="Path or directory for the JPEG snapshot")
+        snapshot.add_argument(
+            "--quality", default="high", choices=["high", "low"], help="Main-stream or smaller sub-stream picture"
+        )
+        snapshot.add_argument(
+            "--channel-id",
+            type=_parse_channel_id,
+            help="Camera channel, such as a second lens; default: channel from the config",
+        )
 
         record = subparsers.add_parser("record")
         self.add_common_options(record)
@@ -441,7 +456,16 @@ class CLI:
                 "removal-accepted": "Removal accepted; not yet verified.",
                 "verification-unavailable": "Could not verify subscription; no create request sent.",
                 "creation-unconfirmed": "Creation result is unknown; no automatic retry.",
+                "subscription-rejected": "Subscription rejected by the camera.",
             }
+            if result.details.get("protocol") == "legacy":
+                messages.update(
+                    {
+                        "subscription-accepted": "Subscription accepted (legacy registration; no status or removal).",
+                        "unknown": "Legacy registration: its current state cannot be queried.",
+                        "unsupported": "Legacy registration: no removal command is known; nothing was sent.",
+                    }
+                )
             print(messages.get(result.status, f"Push: {result.status}."))
         if args.debug:
             diagnostic(result.info())
@@ -575,7 +599,7 @@ class CLI:
         :param cam: Connected camera instance.
         :param cam_cfg: Selected camera configuration.
         """
-        path = cam.snapshot(out=args.out)
+        path = cam.snapshot(out=args.out, quality=args.quality, channel_id=args.channel_id)
         print(msg.Log.SnapshotSaved.format(output=path))
         return 0
 

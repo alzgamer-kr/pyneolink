@@ -1,5 +1,36 @@
 # Push research and tests
 
+## Legacy Registration Without Push V2 (after 0.6.1)
+
+Observed on two battery cameras with LTE: a TrackMix LTE (firmware
+v3.0.0.4346_24121800) and a Go Ranger PT (firmware build 24120500). Both report
+`pushVersion` 1 and answer message `522` with `405`, so the v2 steps described
+below cannot succeed on them.
+
+- Message `124` with the token and client ID of the dedicated receiver returned
+  status 200 and one `PushRspInfo` with `registerHandle` 0.
+- Person and vehicle notifications then reached the existing FCM receiver a few
+  seconds after the event. The phone app kept receiving its own notifications.
+- The data map has `pushVersion` `v1.1` and the fields `UID`, `DEVNAME`, `ALMTYPE`,
+  `ALMNAME`, `alert`, `ALMTIME`, and `SRVTIME`. `ALMTYPE` was `ALARM`; the alert
+  text had the form `Person, Vehicle is detected from <camera name>.`. The TrackMix
+  LTE also sent `Animal is detected from <camera name>.`.
+
+These requests were sent by a test script with the 0.6.1 request and receiver
+code. The fallback in `PushClient.subscribe()` and the `v1.1` parsing were written
+afterwards and are covered by offline tests only.
+
+Not known:
+
+- why an earlier identical request was answered with `-10002`; see the follow-up
+  in the legacy registration check below;
+- whether a registration expires, and whether other models use other codes or
+  texts. [neolink's push notes](https://github.com/QuantumEntangledAndy/neolink/blob/master/crates/pushnoti/README.md)
+  show a `v1.1` message with `ALMTYPE` `MD` and the text `Motion Alert from Cam01`;
+- a camera command that queries or removes the registration. The same notes list
+  HTTP requests of the iOS app for that purpose. They were not tried here, so the
+  SDK does not send them and reports `unknown` and `unsupported` instead.
+
 ## 0.6.0 Release Validation (2026-11-14)
 
 Local preflight passed on Windows with Python 3.11 and 3.14: 686 tests passed
@@ -214,6 +245,15 @@ The subsequent single legacy registration on Home-Back returned
 meaning is unknown. Do not classify this as unsupported, invalid token, a
 session limit or success without further evidence. Do not repeat registration
 or replace the receiver credentials to work around this result.
+
+Follow-up from a second test setup: a reply to message `124` had `ee d8 ff ff`
+in header bytes 16..19. That is `-10002` as one little-endian int32, so `55534`
+is only its lower half and the class field `0xffff` its upper half. The parser
+now reads the payload offset behind it and `Header.status` returns `-10002`.
+The body was not decoded: the reply was seen before the parser supported it and
+did not occur again. Its 184 bytes match the length of the documented
+`PushRspInfo` with `registerHandle` `-1`, which is an inference from the length
+only. The cause of `-10002` is still unknown; the same request was later accepted.
 
 Google documents these Android API-key headers at
 https://docs.cloud.google.com/docs/authentication/api-keys .

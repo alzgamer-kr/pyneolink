@@ -22,6 +22,7 @@ from .core.bc import (
 )
 from .core.const import MSG, MSG_CLASS, msg as const_msg, payloads
 from .core.media import MediaParser, bcmedia_to_mp4, extract_embedded_mp4, looks_like_bcmedia
+from .core.udp_transport import RegistrationUnavailableError
 from .core.xmlutil import xml_to_dict
 from .errors import CameraConnectionError
 from .internal.notifications import send_notification
@@ -1249,7 +1250,13 @@ class SdCard:
                     self._stop_replay_download(raw)
                 if query.label.startswith("playback143/") and not ignore_playback_terminal:
                     self._stop_playback_download()
-            except (EOFError, ConnectionError, InterruptedMessageError, MessageQueueOverflow):
+            except (
+                RegistrationUnavailableError,
+                EOFError,
+                ConnectionError,
+                InterruptedMessageError,
+                MessageQueueOverflow,
+            ):
                 _remove_empty_file(part_path)
                 raise
             except TimeoutError as exc:
@@ -1555,7 +1562,7 @@ class SdCard:
                         )
                         break
                     raise ProtocolError(
-                        _response_detail(msg, const_msg.Error.Response.format(response_code=msg.header.response_code))
+                        _response_detail(msg, const_msg.Error.Response.format(response_code=msg.header.status))
                     )
                 if b"<binaryData>1</binaryData>" in msg.extension:
                     mark_binary(replies.msg_num)
@@ -1710,14 +1717,12 @@ class SdCard:
         )
         seek_reply = self.camera.command(MSG.REPLAY_SEEK, seek_payload)
         if seek_reply.header.response_code != 200:
-            raise ProtocolError(const_msg.Error.ReplaySeekFailed.format(response_code=seek_reply.header.response_code))
+            raise ProtocolError(const_msg.Error.ReplaySeekFailed.format(response_code=seek_reply.header.status))
 
         detail_payload = payloads.replay_file_detail.format(channel_id=channel, name=name, stream_type=stream_type)
         detail_reply = self.camera.command(MSG.FILE_DOWNLOAD, detail_payload)
         if detail_reply.header.response_code != 200:
-            raise ProtocolError(
-                const_msg.Error.ReplayFileDetailFailed.format(response_code=detail_reply.header.response_code)
-            )
+            raise ProtocolError(const_msg.Error.ReplayFileDetailFailed.format(response_code=detail_reply.header.status))
         self._active_replay_name = name
 
     def _stop_replay_download(self, raw: dict) -> None:
@@ -1769,13 +1774,13 @@ class SdCard:
         payload = payloads.hdd_init.format(disk_id=disk_id)
         reply = self.camera.command(MSG.HDD_INIT, payload)
         if reply.header.response_code != 200:
-            raise ProtocolError(const_msg.Error.SdFormatFailed.format(response_code=reply.header.response_code))
+            raise ProtocolError(const_msg.Error.SdFormatFailed.format(response_code=reply.header.status))
 
     def disk_info(self) -> dict:
         """Return parsed SD-card disk information."""
         reply = self.camera.command(MSG.HDD_INFO)
         if reply.header.response_code != 200:
-            raise ProtocolError(const_msg.Error.SdDiskInfoFailed.format(response_code=reply.header.response_code))
+            raise ProtocolError(const_msg.Error.SdDiskInfoFailed.format(response_code=reply.header.status))
         return xml_to_dict(reply.xml_text or "")
 
     def day_records(self, day: date | str | None = None) -> dict:
@@ -1787,7 +1792,7 @@ class SdCard:
         attempts = []
         for query in _day_record_queries(self.camera.config.channel_id, target):
             reply = self.camera.command(query.msg_id, query.payload, extension=query.extension)
-            attempts.append(f"{query.label}: {reply.header.response_code}")
+            attempts.append(f"{query.label}: {reply.header.status}")
             if reply.header.response_code == 200:
                 self.last_attempts = attempts
                 self.last_xml = reply.xml_text
@@ -1873,6 +1878,8 @@ class SdCard:
                         queries.extend(_preview_handle_queries(channel, handle, query.label))
                     if detail["jpeg"] and not debug:
                         return reply.payload
+            except RegistrationUnavailableError:
+                raise  # The camera is unreachable; another query would only wait again.
             except Exception as exc:
                 attempts.append({"label": query.label, "error": f"{type(exc).__name__}: {exc}"})
         self.last_attempts = [_preview_attempt_text(item) for item in attempts]
@@ -2019,7 +2026,7 @@ class SdCard:
             reply = replies.recv(timeout=self.camera.timeout)
             if reply.header.response_code not in (0, 200):
                 raise ProtocolError(
-                    _response_detail(reply, const_msg.Error.Response.format(response_code=reply.header.response_code))
+                    _response_detail(reply, const_msg.Error.Response.format(response_code=reply.header.status))
                 )
             raw_seen, mp4_offset, mp4_started, expected_total = _write_preview_cache_payload(
                 fh,
@@ -2099,7 +2106,7 @@ class SdCard:
             reply = replies.recv(timeout=self.camera.timeout)
             if reply.header.response_code not in (0, 200):
                 raise ProtocolError(
-                    _response_detail(reply, const_msg.Error.Response.format(response_code=reply.header.response_code))
+                    _response_detail(reply, const_msg.Error.Response.format(response_code=reply.header.status))
                 )
             data.extend(reply.payload or b"")
             expected_total = _embedded_mp4_total_size(data)
@@ -2388,12 +2395,14 @@ def _days_between(start: date, end: date):
 def _send_query(camera: Camera, query: _FileInfoQuery, attempts: list[str]):
     try:
         reply = camera.command(query.msg_id, query.payload, extension=query.extension)
+    except RegistrationUnavailableError:
+        raise  # The camera is unreachable; another query would only wait again.
     except TimeoutError:
         attempts.append(f"{query.label}: timeout")
         _debug(camera, f"SD query {query.label} -> timeout")
         return None
-    attempts.append(f"{query.label}: {reply.header.response_code}")
-    _debug(camera, f"SD query {query.label} -> {reply.header.response_code}")
+    attempts.append(f"{query.label}: {reply.header.status}")
+    _debug(camera, f"SD query {query.label} -> {reply.header.status}")
     return reply
 
 

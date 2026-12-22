@@ -39,11 +39,14 @@ from pyneolink.settings import Ir, Pir
 from pyneolink.cli import CLI
 import csv
 import queue
+import socket
 import struct
 import threading
 import time
 import urllib.request
 from pathlib import Path
+
+import pytest
 
 from pyneolink.stream_server import (
     HlsSegment,
@@ -168,6 +171,78 @@ def test_modern_packet_header_roundtrip():
     assert header.msg_num == 7
     assert header.body_len == len(packet) - 24
     assert header.payload_offset == 0
+
+
+@pytest.mark.parametrize(
+    "response_code,msg_class,expected",
+    [
+        (200, MSG_CLASS.MODERN_ZERO, 200),
+        (405, MSG_CLASS.MODERN_ZERO, 405),
+        (0xD8EE, MSG_CLASS.NEGATIVE_STATUS, -10002),
+        (0xFFFF, MSG_CLASS.NEGATIVE_STATUS, -1),
+        # Only the sign-extended upper half makes a status negative.
+        (0xD8EE, MSG_CLASS.MODERN_ZERO, 0xD8EE),
+        (0xDD01, MSG_CLASS.MODERN_REPLY, 0xDD01),
+    ],
+)
+def test_header_status_is_signed_and_raw_fields_are_kept(response_code, msg_class, expected):
+    header = Header.unpack_from(Header(124, 0, 0, 0, 7, response_code, msg_class).pack())
+    assert header.status == expected
+    assert (header.response_code, header.msg_class) == (response_code, msg_class)
+    with pytest.raises(AttributeError):
+        header.status = 200
+
+
+@pytest.mark.parametrize("extension", [b"", payloads.extension.format(channel_id=0)])
+def test_negative_status_reply_keeps_the_following_frame_in_sync(extension):
+    cipher = Cipher("aes", b"0123456789abcdef")
+    reply = xml_document("<PushRspInfo><registerHandle>-1</registerHandle></PushRspInfo>")
+    ext_raw, payload_raw = (cipher.encrypt(0, part) if part else b"" for part in (extension, reply))
+    # Written by hand: magic, id, length, channel, stream, number, int32 status, payload offset.
+    wire = struct.pack("<III BB H", 0x0ABCDEF0, 124, len(ext_raw + payload_raw), 0, 0, 7)
+    wire += bytes.fromhex("eed8ffff") + struct.pack("<I", len(ext_raw)) + ext_raw + payload_raw
+    assert wire == encode_modern(
+        124,
+        7,
+        reply,
+        extension=extension,
+        response_code=0xD8EE,
+        msg_class=MSG_CLASS.NEGATIVE_STATUS,
+        cipher=cipher,
+    )
+    following = xml_document("<Following />")
+    wire += encode_modern(93, 8, following, response_code=200, msg_class=MSG_CLASS.MODERN_ZERO, cipher=cipher)
+
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        writer.sendall(wire)
+        first = recv_message(reader, cipher, timeout=2)
+        second = recv_message(reader, cipher, timeout=2)
+
+    assert first.header.status == -10002
+    assert (first.header.response_code, first.header.msg_class) == (55534, 0xFFFF)
+    assert (first.extension, first.payload) == (extension, reply)
+    assert first.xml_root.findtext(".//registerHandle") == "-1"
+    assert (second.header.msg_id, second.header.status, second.payload) == (93, 200, following)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda camera: Battery(camera).refresh(mode="online"),
+        lambda camera: Ptz(camera).presets(),
+        lambda camera: SdCard(camera).disk_info(),
+    ],
+)
+def test_error_messages_show_the_signed_status(call):
+    class FakeCamera:
+        config = CameraConfig(name="front")
+
+        def command(self, msg_id, *_args, **_kwargs):
+            return Message(Header(msg_id, 0, 0, 0, 1, 0xD8EE, MSG_CLASS.NEGATIVE_STATUS))
+
+    with pytest.raises(ProtocolError, match="response -10002$"):
+        call(FakeCamera())
 
 
 def test_full_aes_binary_keeps_raw_tail_after_encrypt_len():
@@ -2870,7 +2945,7 @@ def test_camera_snapshot_reconnects_once_after_timeout(tmp_path):
     camera = Camera(uuid="ABCDEF0123456789", password="secret", state_path=None)
     calls = {"snapshot": 0, "reconnect": 0}
 
-    def snapshot_once(*, out):
+    def snapshot_once(*, out, **request):
         calls["snapshot"] += 1
         if calls["snapshot"] == 1:
             raise TimeoutError("Timed out waiting for UDP Baichuan data")

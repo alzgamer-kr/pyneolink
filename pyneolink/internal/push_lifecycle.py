@@ -13,9 +13,14 @@ from pyneolink.internal import push_fcm as receiver_probe
 from pyneolink.internal import push_registration as registration
 from pyneolink.internal import push_subscription as removal
 from pyneolink.internal.push_fcm import PURPOSE, SafeDependencyLog, emit, exclusive_run
-from pyneolink.internal.push_protocol import APPROVED_CAMERA, legacy_payload
+from pyneolink.internal.push_protocol import APPROVED_CAMERA, PUSH_INFO_ID, legacy_payload
 
 ROOT = Path(__file__).resolve().parents[2]
+LEGACY_OUTCOMES = {
+    "accepted": "subscription-accepted",
+    "rejected": "subscription-rejected",
+    "pending-or-unknown": "creation-unconfirmed",
+}
 
 
 def verify_subscription(config: CameraConfig, state: dict, state_path: Path | StateDocument) -> dict:
@@ -51,10 +56,29 @@ def verify_subscription(config: CameraConfig, state: dict, state_path: Path | St
     }
 
 
+def subscribe_legacy(config: CameraConfig, receiver: dict, state_path: Path | StateDocument) -> dict:
+    """Send one legacy registration; no command is known that could verify it."""
+    result = registration.create_legacy_registration(
+        config, receiver["fcm_token"], receiver["client_id"], state_path, allow_registration=True
+    )
+    return {
+        "stage": "legacy-registration",
+        "outcome": LEGACY_OUTCOMES[result["registration_status"]],
+        "subscription_verified": False,
+        "create_request_sent": True,
+        **result,
+    }
+
+
 def subscribe(
     config: CameraConfig, credentials: Path | StateDocument, state_path: Path | StateDocument, *, confirm: bool = False
 ) -> dict:
-    """Reuse an identity; register once on explicit approval, never reset attempts."""
+    """Reuse an identity; register once on explicit approval, never reset attempts.
+
+    A camera without push v2 (405 in reply to 522) gets one legacy registration
+    instead. A later call renews it without 522, but only if it was accepted; a
+    rejected or unclear registration does not rule out push v2 for good.
+    """
     if config.channel_id != 0:
         raise ValueError("Push currently supports standalone cameras on channel 0")
     if document_identity(credentials) == document_identity(state_path):
@@ -71,7 +95,9 @@ def subscribe(
         registration.listener_payload("validation-only", config.uid)
         # Protect inspection against other probes; mutation helpers take their own lock.
         with exclusive_run(state_path):
-            has_identity = document_exists(state_path)
+            legacy_state = registration.load_legacy_state(config, state_path)
+            legacy = legacy_state is not None and legacy_state.get("registration_status") == "accepted"
+            has_identity = legacy_state is None and document_exists(state_path)
             if has_identity:
                 state = read_document(state_path)
                 if not isinstance(state, dict) or state.get("purpose") != registration.V2_PURPOSE:
@@ -120,16 +146,19 @@ def subscribe(
                     }
                 registration.load_listener_request(config, token, state_path)
         if not confirm:
-            return {
-                "ready": True,
-                "network": False,
-                "camera_connections": 0,
-                "planned_msg_ids": [526, 524] if has_identity else [522, 524],
-            }
-        if not has_identity:
+            preflight = {"ready": True, "network": False, "camera_connections": 0}
+            if legacy:
+                return {**preflight, "planned_msg_ids": [PUSH_INFO_ID]}
+            if has_identity:
+                return {**preflight, "planned_msg_ids": [526, 524]}
+            return {**preflight, "planned_msg_ids": [522, 524], "fallback_msg_ids": [PUSH_INFO_ID]}
+        if not has_identity and not legacy:
             result = registration.request_client_id(config, token, state_path, allow_registration=True)
-            if not result["client_id_saved"]:
+            legacy = registration.push_v2_unsupported(result)
+            if not legacy and not result["client_id_saved"]:
                 return {"stage": "client-id", **result}
+        if legacy:
+            return subscribe_legacy(config, receiver, state_path)
         try:
             result = registration.create_listener(config, token, state_path, allow_registration=True)
         except TimeoutError:
@@ -230,6 +259,7 @@ def main(argv: list[str] | None = None) -> int:
                     "ready",
                     "already_registered_locally",
                     "listener_created",
+                    "registration_accepted",
                     "subscription_verified",
                 )
             )
