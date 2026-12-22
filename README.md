@@ -568,6 +568,7 @@ Snapshots and local recording:
 
 ```powershell
 python pyneolink/cli.py snapshot --camera "Home-Front" --out snapshots/
+python pyneolink/cli.py snapshot --camera "Home-Front" --out snapshots/tele.jpg --quality low --channel-id 1
 python pyneolink/cli.py record --camera "Home-Front" --out recordings/ --duration 30 --quality high
 python pyneolink/cli.py record --camera "Home-Front" --out recordings/live.ts --quality low
 ```
@@ -807,7 +808,14 @@ from pyneolink import Camera
 with Camera(uuid="ABCDEF0123456789", username="admin", password="password") as camera:
     camera.snapshot(out="snapshots")
     image = camera.snapshot()
+    small = camera.snapshot(quality="low")
+    tele = camera.snapshot(quality="low", channel_id=1)
 ```
+
+`quality="low"` requests the smaller sub-stream picture, which saves transfer
+time and mobile data. A Go Ranger PT ignored it and sent its full-size picture.
+`channel_id` selects another lens; channel `1` was the tele lens of the tested
+TrackMix LTE. Take the pictures of several lenses one after the other.
 
 Local recording from the SDK:
 

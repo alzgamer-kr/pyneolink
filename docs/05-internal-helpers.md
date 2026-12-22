@@ -44,6 +44,7 @@ Snapshot response helpers.
 
 Responsible for:
 
+- mapping `high` and `low` quality to the stream type of the request;
 - parsing snapshot XML metadata;
 - reading camera-provided file names;
 - validating expected snapshot size;

@@ -32,6 +32,7 @@ class Error(StrEnum):
     RelayConnectCancelled = "The relay connection attempt was cancelled"
     HlsRequiresH264OrH265 = "HLS requires H264 or H265 camera video"
     InvalidQuality = 'quality must be "high" or "low"'
+    ChannelIdValue = "channel_id must be an integer from 0 through 255"
     NoReadableVideoFrames = "BCMedia stream did not contain readable video frames"
     SelectOneCamera = "Specify --camera when the config has zero or multiple cameras"
     SdReplayNeedsNameAndStart = "Replay download needs file name and startTime"

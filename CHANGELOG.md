@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- `Camera.snapshot()` accepts `quality="low"` for the smaller sub-stream picture
+  and `channel_id` for another lens, such as the tele lens of a TrackMix LTE. The
+  CLI has matching `--quality` and `--channel-id` options. Defaults are unchanged.
+
 ### Fixed
 
 - Read replies with a negative 32-bit status, such as `-10002` in reply to

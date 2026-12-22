@@ -2945,7 +2945,7 @@ def test_camera_snapshot_reconnects_once_after_timeout(tmp_path):
     camera = Camera(uuid="ABCDEF0123456789", password="secret", state_path=None)
     calls = {"snapshot": 0, "reconnect": 0}
 
-    def snapshot_once(*, out):
+    def snapshot_once(*, out, **request):
         calls["snapshot"] += 1
         if calls["snapshot"] == 1:
             raise TimeoutError("Timed out waiting for UDP Baichuan data")

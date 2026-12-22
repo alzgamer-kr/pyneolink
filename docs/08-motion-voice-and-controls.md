@@ -92,7 +92,7 @@ Implementation notes:
 
 ## Snapshot
 
-`camera.snapshot(out="snapshots")` asks the camera for a JPEG snapshot. It can also return bytes when `out` is omitted.
+`camera.snapshot(out="snapshots")` asks the camera for a JPEG snapshot. It can also return bytes when `out` is omitted. `quality="low"` requests a smaller picture and `channel_id` another lens; see [Media And Streaming](07-media-and-streaming.md#snapshot).
 
 ## LED And Reboot
 

@@ -36,7 +36,7 @@ from .motion import Motion
 from .ptz import Ptz
 from .core.xmlutil import xml_to_dict
 from .internal.camera import CameraOnlineLease, redact_sensitive, split_address, stream_params
-from .internal.snapshot import parse_snapshot_info, snapshot_output_path
+from .internal.snapshot import parse_snapshot_info, snapshot_channel, snapshot_output_path, snapshot_stream_type
 from .recorder import StreamRecorder
 from .sd_card import SdCard
 from .settings import Settings
@@ -525,8 +525,14 @@ class Camera(AbstractContextManager["Camera"]):
         out: str | Path | None = None,
         retry_on_timeout: bool = True,
         reconnect_retries: int = 1,
+        quality: str = "high",
+        channel_id: int | None = None,
     ) -> bytes | Path:
         """Capture a JPEG snapshot.
+
+        Take pictures of several lenses one after the other. This method does not
+        separate the image packets of parallel requests, so parallel snapshots on
+        one camera would mix them.
 
         :param out: Optional file path or directory. When omitted, bytes are
             returned. When a directory is provided, the camera file name is used.
@@ -534,13 +540,21 @@ class Camera(AbstractContextManager["Camera"]):
             when the current UDP session times out.
         :param reconnect_retries: Number of reconnect attempts for stale snapshot
             sessions. The default retries once.
+        :param quality: `high` for the main-stream picture or `low` for the
+            smaller sub-stream picture.
+        :param channel_id: Optional channel override, such as the second lens of
+            a dual-lens camera. Defaults to the camera config channel.
+        :raises ValueError: The quality is neither `high` nor `low`, or the channel
+            is not an integer from 0 through 255.
         """
+        stream_type = snapshot_stream_type(quality)
+        channel_id = snapshot_channel(self.config.channel_id if channel_id is None else channel_id)
         attempts = max(0, reconnect_retries if retry_on_timeout else 0) + 1
         close_generation = self._close_generation
         last_error: BaseException | None = None
         for attempt in range(attempts):
             try:
-                return self._snapshot_once(out=out)
+                return self._snapshot_once(out=out, stream_type=stream_type, channel_id=channel_id)
             except RegistrationUnavailableError:
                 raise  # The wake window has already repeated the attempt.
             except (TimeoutError, EOFError, ConnectionError, InterruptedMessageError, MessageQueueOverflow) as exc:
@@ -558,6 +572,8 @@ class Camera(AbstractContextManager["Camera"]):
         self,
         *,
         out: str | Path | None,
+        stream_type: str,
+        channel_id: int,
     ) -> bytes | Path:
         def matches_snapshot(message, sent_msg_num: int) -> bool:
             return message.header.msg_id == MSG.SNAP and (
@@ -566,11 +582,9 @@ class Camera(AbstractContextManager["Camera"]):
 
         with self.request_messages(
             MSG.SNAP,
-            payloads.snapshot.format(
-                channel_id=self.config.channel_id,
-                stream_type="main",
-            ),
-            extension=payloads.extension.format(channel_id=self.config.channel_id),
+            payloads.snapshot.format(channel_id=channel_id, stream_type=stream_type),
+            extension=payloads.extension.format(channel_id=channel_id),
+            channel_id=channel_id,
             matcher=matches_snapshot,
             maxsize=4096,
         ) as replies:
