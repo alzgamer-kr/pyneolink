@@ -56,7 +56,7 @@ class Battery:
         """
         reply = self._request(mode=mode)
         if reply.header.response_code != 200:
-            raise ProtocolError(msg.Error.BatteryInfoFailed.format(response_code=reply.header.response_code))
+            raise ProtocolError(msg.Error.BatteryInfoFailed.format(response_code=reply.header.status))
         return BatteryInfo(parse_battery_xml(reply.xml_root))
 
     def watch(

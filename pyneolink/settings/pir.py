@@ -60,7 +60,7 @@ class Pir:
                 time.sleep(0.5)
                 continue
             if reply.header.response_code != 200:
-                raise ProtocolError(msg.Error.PirInfoFailed.format(response_code=reply.header.response_code))
+                raise ProtocolError(msg.Error.PirInfoFailed.format(response_code=reply.header.status))
             config = _find_pir_config(reply.xml_root)
             if config is None:
                 raise ProtocolError(msg.Error.PirStateMissing)
@@ -78,7 +78,7 @@ class Pir:
             reconnect_retries=0,
         )
         if reply.header.response_code != 200:
-            raise ProtocolError(msg.Error.PirSetFailed.format(response_code=reply.header.response_code))
+            raise ProtocolError(msg.Error.PirSetFailed.format(response_code=reply.header.status))
 
 
 def _find_pir_config(root: ET.Element | None) -> ET.Element | None:

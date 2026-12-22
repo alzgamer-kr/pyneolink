@@ -69,7 +69,7 @@ class Ir:
     def _get_config(self) -> ET.Element:
         reply = self.camera.command(MSG.GET_LED, extension=payloads.extension.format(channel_id=self.channel_id))
         if reply.header.response_code != 200:
-            raise ProtocolError(msg.Error.IrInfoFailed.format(response_code=reply.header.response_code))
+            raise ProtocolError(msg.Error.IrInfoFailed.format(response_code=reply.header.status))
         config = _find_led_state(reply.xml_root)
         if config is None:
             raise ProtocolError(msg.Error.LedStateMissing)
@@ -86,7 +86,7 @@ class Ir:
             reconnect_retries=0,
         )
         if reply.header.response_code != 200:
-            raise ProtocolError(msg.Error.IrSetFailed.format(response_code=reply.header.response_code))
+            raise ProtocolError(msg.Error.IrSetFailed.format(response_code=reply.header.status))
 
 
 def _find_led_state(root: ET.Element | None) -> ET.Element | None:

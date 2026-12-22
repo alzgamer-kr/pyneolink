@@ -50,7 +50,7 @@ class Voice:
             MSG.TALKABILITY, extension=payloads.extension.format(channel_id=self.camera.config.channel_id)
         )
         if reply.header.response_code != 200:
-            raise ProtocolError(msg.Error.Response.format(response_code=reply.header.response_code))
+            raise ProtocolError(msg.Error.Response.format(response_code=reply.header.status))
         if reply.xml_text:
             self._debug("talk ability " + " ".join(reply.xml_text.split())[:800])
         return parse_talk_config(reply.xml_root, channel_id=self.camera.config.channel_id)
@@ -199,7 +199,7 @@ class Voice:
                 extension=payloads.extension.format(channel_id=config.channel_id),
             )
         if reply.header.response_code != 200:
-            raise ProtocolError(msg.Error.Response.format(response_code=reply.header.response_code))
+            raise ProtocolError(msg.Error.Response.format(response_code=reply.header.status))
         self._debug(
             "talk config accepted "
             f"sample_rate={config.sample_rate} block_align={config.block_align} "
@@ -234,7 +234,7 @@ class Voice:
                 reply = self._talk_replies.recv(timeout=self.camera.timeout)
                 response = str(reply.header.response_code)
                 if reply.header.response_code not in (0, 200):
-                    raise ProtocolError(msg.Error.Response.format(response_code=reply.header.response_code))
+                    raise ProtocolError(msg.Error.Response.format(response_code=reply.header.status))
             sent += 1
             if sent <= 5 or sent % 25 == 0:
                 self._debug(
@@ -275,7 +275,7 @@ class Voice:
             MSG.PLAY_AUDIO, payload, extension=payloads.extension.format(channel_id=self.camera.config.channel_id)
         )
         if reply.header.response_code not in (0, 200):
-            raise ProtocolError(msg.Error.Response.format(response_code=reply.header.response_code))
+            raise ProtocolError(msg.Error.Response.format(response_code=reply.header.status))
         self._debug("siren command accepted")
 
     def _debug(self, text: str) -> None:

@@ -9,6 +9,14 @@ from dataclasses import dataclass
 from .crypto import Cipher
 from .const import MAGIC, MSG, MSG_CLASS, msg
 
+# Classes whose 20 byte header is followed by a uint32 payload offset.
+_PAYLOAD_OFFSET_CLASSES = (
+    MSG_CLASS.MODERN,
+    MSG_CLASS.FILE_DOWNLOAD,
+    MSG_CLASS.MODERN_ZERO,
+    MSG_CLASS.NEGATIVE_STATUS,
+)
+
 
 class ProtocolError(RuntimeError):
     """Raised for Baichuan protocol errors."""
@@ -47,7 +55,8 @@ class Header:
     :param channel_id: Camera channel id.
     :param stream_type: Raw stream type code.
     :param msg_num: Message correlation number.
-    :param response_code: Camera response/status code.
+    :param response_code: Camera response/status code as raw unsigned 16 bits;
+        use ``status`` for the signed value.
     :param msg_class: Baichuan message class.
     :param payload_offset: Optional extension length before payload.
     """
@@ -64,10 +73,19 @@ class Header:
     @property
     def has_payload_offset(self) -> bool:
         """Return whether this header carries an extension-length field."""
-        return (
-            self.msg_class in (MSG_CLASS.MODERN, MSG_CLASS.FILE_DOWNLOAD, MSG_CLASS.MODERN_ZERO)
-            or self.msg_id == MSG.FILE_REPLAY
-        )
+        return self.msg_class in _PAYLOAD_OFFSET_CLASSES or self.msg_id == MSG.FILE_REPLAY
+
+    @property
+    def status(self) -> int:
+        """Return the signed camera status, for example 200, 405, or -10002.
+
+        A negative status fills the status and class fields as one int32, so its
+        upper half is read as class 0xFFFF. ``response_code`` and ``msg_class``
+        keep exposing the raw 16-bit fields.
+        """
+        if self.msg_class == MSG_CLASS.NEGATIVE_STATUS:
+            return self.response_code - 0x10000
+        return self.response_code
 
     @property
     def is_modern(self) -> bool:
@@ -105,12 +123,10 @@ class Header:
         )
         if magic not in (MAGIC.BAICHUAN, MAGIC.BAICHUAN_REVERSED):
             raise InvalidMagicError(magic, data[:20])
-        payload_offset = None
-        if msg_class in (MSG_CLASS.MODERN, MSG_CLASS.FILE_DOWNLOAD, MSG_CLASS.MODERN_ZERO) or msg_id == MSG.FILE_REPLAY:
-            if len(data) < 24:
-                return cls(msg_id, body_len, channel_id, stream_type, msg_num, response_code, msg_class, None)
-            payload_offset = struct.unpack("<I", data[20:24])[0]
-        return cls(msg_id, body_len, channel_id, stream_type, msg_num, response_code, msg_class, payload_offset)
+        header = cls(msg_id, body_len, channel_id, stream_type, msg_num, response_code, msg_class)
+        if header.has_payload_offset and len(data) >= 24:
+            header.payload_offset = struct.unpack("<I", data[20:24])[0]
+        return header
 
 
 @dataclass
@@ -192,7 +208,9 @@ def encode_modern(
     enc_ext = wire_cipher.encrypt(channel_id, extension) if extension else b""
     enc_payload = payload if binary_payload else wire_cipher.encrypt(channel_id, payload) if payload else b""
     body = enc_ext + enc_payload
-    payload_offset = len(enc_ext) if msg_class in (MSG_CLASS.MODERN, MSG_CLASS.MODERN_ZERO) else None
+    payload_offset = (
+        len(enc_ext) if msg_class in (MSG_CLASS.MODERN, MSG_CLASS.MODERN_ZERO, MSG_CLASS.NEGATIVE_STATUS) else None
+    )
     return (
         Header(msg_id, len(body), channel_id, stream_type, msg_num, response_code, msg_class, payload_offset).pack()
         + body

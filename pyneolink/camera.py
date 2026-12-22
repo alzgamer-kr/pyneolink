@@ -436,7 +436,7 @@ class Camera(AbstractContextManager["Camera"]):
         self._send(encode_modern(MSG.LOGIN, msg_num, payload, channel_id=self.config.channel_id, cipher=self.cipher))
         modern = self._recv()
         if modern.header.response_code != 200:
-            raise ProtocolError(msg.Error.LoginFailed.format(response_code=modern.header.response_code))
+            raise ProtocolError(msg.Error.LoginFailed.format(response_code=modern.header.status))
         self.login_xml = modern.xml_text or ""
         device_type = (find_text(modern.xml_root, "type") or "").casefold()
         self._session_readiness_required = device_type in BATTERY_CAMERA_TYPES
@@ -552,7 +552,7 @@ class Camera(AbstractContextManager["Camera"]):
         ) as replies:
             info = replies.recv(timeout=self.timeout)
             if info.header.response_code != 200:
-                raise ProtocolError(msg.Error.SnapshotInfoFailed.format(response_code=info.header.response_code))
+                raise ProtocolError(msg.Error.SnapshotInfoFailed.format(response_code=info.header.status))
 
             file_name, expected_size = parse_snapshot_info(info.xml_root)
             data = bytearray()
@@ -563,7 +563,7 @@ class Camera(AbstractContextManager["Camera"]):
                 if reply.header.response_code == 201:
                     break
                 if reply.header.response_code != 200:
-                    raise ProtocolError(msg.Error.SnapshotDataFailed.format(response_code=reply.header.response_code))
+                    raise ProtocolError(msg.Error.SnapshotDataFailed.format(response_code=reply.header.status))
 
         if expected_size is not None and len(data) != expected_size:
             raise ProtocolError(
@@ -758,7 +758,7 @@ class Camera(AbstractContextManager["Camera"]):
         ) as replies:
             reply_msg = replies.recv(timeout=self.timeout)
             if reply_msg.header.response_code != 200:
-                raise ProtocolError(msg.Error.StreamStartFailed.format(response_code=reply_msg.header.response_code))
+                raise ProtocolError(msg.Error.StreamStartFailed.format(response_code=reply_msg.header.status))
             self.binary_msg_nums.add(replies.msg_num)
             return replies.msg_num
 
@@ -784,7 +784,7 @@ class Camera(AbstractContextManager["Camera"]):
             except TimeoutError:
                 return
             if reply_msg.header.response_code not in (0, 200) and self.debug:
-                print(msg.Log.StreamStopReturned.format(response_code=reply_msg.header.response_code))
+                print(msg.Log.StreamStopReturned.format(response_code=reply_msg.header.status))
 
     def continue_preview(
         self,
@@ -877,7 +877,7 @@ class Camera(AbstractContextManager["Camera"]):
             close_generation = self._close_generation
             start_reply = replies.recv(timeout=self.timeout)
             if start_reply.header.response_code != 200:
-                raise ProtocolError(msg.Error.StreamStartFailed.format(response_code=start_reply.header.response_code))
+                raise ProtocolError(msg.Error.StreamStartFailed.format(response_code=start_reply.header.status))
             self.binary_msg_nums.add(msg_num)
             next_keepalive_at = time.monotonic() + 0.75
             last_payload_at = time.monotonic()

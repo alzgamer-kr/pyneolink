@@ -215,6 +215,15 @@ meaning is unknown. Do not classify this as unsupported, invalid token, a
 session limit or success without further evidence. Do not repeat registration
 or replace the receiver credentials to work around this result.
 
+Follow-up from a second test setup: a reply to message `124` had `ee d8 ff ff`
+in header bytes 16..19. That is `-10002` as one little-endian int32, so `55534`
+is only its lower half and the class field `0xffff` its upper half. The parser
+now reads the payload offset behind it and `Header.status` returns `-10002`.
+The body was not decoded: the reply was seen before the parser supported it and
+did not occur again. Its 184 bytes match the length of the documented
+`PushRspInfo` with `registerHandle` `-1`, which is an inference from the length
+only. The cause of `-10002` is still unknown; the same request was later accepted.
+
 Google documents these Android API-key headers at
 https://docs.cloud.google.com/docs/authentication/api-keys .
 

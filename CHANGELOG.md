@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Read replies with a negative 32-bit status, such as `-10002` in reply to
+  message `124`, completely. The status fills the response-code and class
+  fields; the payload offset behind it was not consumed, which garbled the
+  reply and desynchronized the following frame. `Header.status` and the error
+  messages show the signed value, `response_code` and `msg_class` are unchanged.
+  The body layout is inferred from its length because the reply did not occur
+  again.
+
 ## 0.6.1
 
 README and documentation privacy fix. Release notes prepared on 2026-11-14.
