@@ -5,6 +5,7 @@ import time
 
 from .core.bc import ProtocolError
 from .core.const import MSG, msg, payloads
+from .core.udp_transport import RegistrationUnavailableError
 from .internal.battery import normalize_mode, parse_battery_xml
 
 
@@ -90,6 +91,8 @@ class Battery:
             for attempt in range(retries + 1):
                 try:
                     return self.camera.command(MSG.BATTERY, extension=extension)
+                except RegistrationUnavailableError:
+                    raise  # The wake window has already repeated the attempt.
                 except (TimeoutError, EOFError, OSError):
                     if attempt >= retries:
                         raise
@@ -180,6 +183,8 @@ class BatteryInfoUpdates:
             if not self.closed:
                 try:
                     self.battery.keepalive()
+                except RegistrationUnavailableError:
+                    raise  # The wake window has already repeated the attempt.
                 except (TimeoutError, EOFError, OSError):
                     self.battery.camera.reconnect()
 

@@ -22,6 +22,7 @@ from .core.bc import (
 )
 from .core.const import MSG, MSG_CLASS, msg as const_msg, payloads
 from .core.media import MediaParser, bcmedia_to_mp4, extract_embedded_mp4, looks_like_bcmedia
+from .core.udp_transport import RegistrationUnavailableError
 from .core.xmlutil import xml_to_dict
 from .errors import CameraConnectionError
 from .internal.notifications import send_notification
@@ -1249,7 +1250,13 @@ class SdCard:
                     self._stop_replay_download(raw)
                 if query.label.startswith("playback143/") and not ignore_playback_terminal:
                     self._stop_playback_download()
-            except (EOFError, ConnectionError, InterruptedMessageError, MessageQueueOverflow):
+            except (
+                RegistrationUnavailableError,
+                EOFError,
+                ConnectionError,
+                InterruptedMessageError,
+                MessageQueueOverflow,
+            ):
                 _remove_empty_file(part_path)
                 raise
             except TimeoutError as exc:
@@ -1871,6 +1878,8 @@ class SdCard:
                         queries.extend(_preview_handle_queries(channel, handle, query.label))
                     if detail["jpeg"] and not debug:
                         return reply.payload
+            except RegistrationUnavailableError:
+                raise  # The camera is unreachable; another query would only wait again.
             except Exception as exc:
                 attempts.append({"label": query.label, "error": f"{type(exc).__name__}: {exc}"})
         self.last_attempts = [_preview_attempt_text(item) for item in attempts]
@@ -2386,6 +2395,8 @@ def _days_between(start: date, end: date):
 def _send_query(camera: Camera, query: _FileInfoQuery, attempts: list[str]):
     try:
         reply = camera.command(query.msg_id, query.payload, extension=query.extension)
+    except RegistrationUnavailableError:
+        raise  # The camera is unreachable; another query would only wait again.
     except TimeoutError:
         attempts.append(f"{query.label}: timeout")
         _debug(camera, f"SD query {query.label} -> timeout")

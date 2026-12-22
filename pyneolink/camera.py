@@ -26,7 +26,12 @@ from .core.crypto import Cipher, make_aes_key, md5_hex
 from .core.discovery import local_discover, remote_uid_lookup
 from .core.state import ConnectionState
 from .core.storage import DEFAULT_STORAGE_DIR, connection_state_path
-from .core.udp_transport import UdpBcConnection, connect_local_direct, connect_relay
+from .core.udp_transport import (
+    RegistrationUnavailableError,
+    UdpBcConnection,
+    connect_local_direct,
+    connect_relay,
+)
 from .motion import Motion
 from .ptz import Ptz
 from .core.xmlutil import xml_to_dict
@@ -123,6 +128,7 @@ class Camera(AbstractContextManager["Camera"]):
         self.debug = debug
         self._online_required = 0
         self._close_generation = 0
+        self._connect_cancel = threading.Event()
         self._send_lock = threading.RLock()
         self._reconnect_lock = threading.RLock()
         self._dispatch_lock = threading.RLock()
@@ -154,6 +160,7 @@ class Camera(AbstractContextManager["Camera"]):
 
     def connect(self) -> None:
         """Open a transport connection to the camera."""
+        cancel_event = self._connect_cancel = threading.Event()
         if (
             self.config.uid
             and not self.config.address
@@ -181,7 +188,12 @@ class Camera(AbstractContextManager["Camera"]):
         if len(resolved) == 3 and resolved[2] == "udp-relay":
             if not self.config.uid:
                 raise ValueError(msg.Error.UdpRelayRequiresUid)
-            self.sock = connect_relay(self.config.uid, timeout=max(self.timeout, 20.0), debug=self.debug)
+            self.sock = connect_relay(
+                self.config.uid,
+                timeout=max(self.timeout, 20.0),
+                debug=self.debug,
+                cancel_event=cancel_event,
+            )
             self.connected_address = self.sock.addr
             if self.state:
                 self.state.update_address(
@@ -198,13 +210,23 @@ class Camera(AbstractContextManager["Camera"]):
             self.state.update_address(self.config.name, f"{host}:{port}", uid=self.config.uid, transport="tcp")
 
     def close(self) -> None:
-        """Close the current transport connection and clear login state."""
-        with self._reconnect_lock:
+        """Close the current transport connection and clear login state.
+
+        A relay connection attempt of another thread ends early with
+        ``RegistrationUnavailableError``.
+        """
+        self._connect_cancel.set()
+        # The other thread holds the lock during its attempt and may only be about to start it.
+        while not self._reconnect_lock.acquire(timeout=0.1):
+            self._connect_cancel.set()
+        try:
             self._close_generation += 1
             self._close_transport()
             self.stop_dispatcher()
             self.login_xml = ""
             self._reset_session_readiness()
+        finally:
+            self._reconnect_lock.release()
 
     def _close_transport(self) -> None:
         self._dispatch_stop.set()
@@ -519,6 +541,8 @@ class Camera(AbstractContextManager["Camera"]):
         for attempt in range(attempts):
             try:
                 return self._snapshot_once(out=out)
+            except RegistrationUnavailableError:
+                raise  # The wake window has already repeated the attempt.
             except (TimeoutError, EOFError, ConnectionError, InterruptedMessageError, MessageQueueOverflow) as exc:
                 last_error = exc
                 if attempt >= attempts - 1 or self._close_generation != close_generation:
@@ -691,6 +715,8 @@ class Camera(AbstractContextManager["Camera"]):
                     maxsize=10,
                 ) as replies:
                     return replies.recv(timeout=self.timeout)
+            except RegistrationUnavailableError:
+                raise  # The wake window has already repeated the attempt.
             except (TimeoutError, EOFError, OSError, InterruptedMessageError, MessageQueueOverflow) as exc:
                 last_error = exc
                 if attempt >= attempts - 1 or self._close_generation != close_generation:
@@ -838,7 +864,9 @@ class Camera(AbstractContextManager["Camera"]):
 
         The stream and every concurrent helper share this camera's dispatcher.
         Recoverable failures replace the transport session and re-register the
-        stream route without exposing session management to callers.
+        stream route without exposing session management to callers. A
+        ``RegistrationUnavailableError`` ends the stream so that callers can wait
+        before they try to wake the camera again.
         """
         close_generation = self._close_generation
         with self.require_online():
@@ -847,6 +875,8 @@ class Camera(AbstractContextManager["Camera"]):
                     self.ensure_connected()
                     yield from self._read_stream_payloads_dispatched(stream, stall_timeout=stall_timeout)
                     return
+                except RegistrationUnavailableError:
+                    raise  # The wake window has already repeated the attempt.
                 except RECOVERABLE_STREAM_ERRORS as exc:
                     if self._close_generation != close_generation:
                         return

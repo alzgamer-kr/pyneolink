@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from pyneolink.core.media import MediaPacket
+from pyneolink.core.discovery import encode_discovery_xml
 from pyneolink.core.udp_transport import RegistrationUnavailableError, connect_relay
 from pyneolink.stream_server import HlsSession, MpegTsMuxer, _HlsSegmentBuilder, _hls_playlist
 
@@ -255,9 +256,9 @@ def test_register_failure_is_typed_timeout_and_closes_socket(monkeypatch, timeou
     monkeypatch.setattr("pyneolink.core.udp_transport._lookup_with_socket", lambda *args, **kw: SimpleNamespace(xml=""))
     monkeypatch.setattr("pyneolink.core.udp_transport._find_in_xml", lambda *args: ("127.0.0.1", 9999))
     monkeypatch.setattr("pyneolink.core.udp_transport._local_ip_for", lambda *args: "127.0.0.1")
-    reply = Mock(return_value="<R2C_C_R/>", side_effect=TimeoutError("no reply") if timeout else None)
-    monkeypatch.setattr("pyneolink.core.udp_transport._retry_discovery", reply)
+    sock.recvfrom.return_value = encode_discovery_xml(1, "<P2P><R2C_C_R/></P2P>"), ("127.0.0.1", 9999)
+    sock.recvfrom.side_effect = TimeoutError("no reply") if timeout else None
     with pytest.raises(RegistrationUnavailableError) as raised:
-        connect_relay("offline")
+        connect_relay("offline", wake_timeout=0.05)
     assert isinstance(raised.value, TimeoutError)
     sock.close.assert_called_once()

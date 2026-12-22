@@ -11,6 +11,26 @@
   messages show the signed value, `response_code` and `msg_class` are unchanged.
   The body layout is inferred from its length because the reply did not occur
   again.
+- Wait for battery cameras that are still asleep when a relay connection starts.
+  The register server can first announce a relay with port `0`; sending there
+  raised `OSError` and ended the attempt. `connect_relay()` now ignores unusable
+  addresses, keeps its socket and client id, repeats `C2R_C` with a back-off, and
+  accepts a confirmation for every announced session. The new `wake_timeout`
+  keyword (45 seconds) limits registration and channel setup together; `timeout`
+  still limits the lookup and the reads of the resulting connection.
+- One unreachable candidate address no longer stops the other candidates, and a
+  channel opened by the camera (`D2C_T`) is answered.
+- Close the UDP socket on every failed relay attempt. Candidates that never
+  answer now raise `RegistrationUnavailableError` instead of a plain
+  `TimeoutError`, so HLS also waits 2-5 minutes before retrying them.
+- `Camera` and its helpers no longer reconnect after `RegistrationUnavailableError`,
+  because the wake window already contains the retries. SD-card listing and
+  preview raise it instead of trying their remaining requests.
+- `Camera.close()` ends a relay connection attempt of another thread instead of
+  waiting for it. `connect_relay()` has the new keyword `cancel_event` for this.
+- `UdpBcConnection.close()` tells the camera that the session has ended
+  (`C2D_DISC`) instead of leaving it to the camera's heartbeat timeout. This
+  applies to every UDP connection, including local ones.
 
 ## 0.6.1
 
